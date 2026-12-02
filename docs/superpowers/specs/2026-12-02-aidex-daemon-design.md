@@ -100,7 +100,7 @@ Nouveaux modules : `src/daemon/` (`main`, `protocol`, `session`, `router`, `pool
 **Racine de code et `<racine8>`, définition normative pour les deux implémentations.**
 
 - La racine de code est le chemin canonique du dossier `build`, celui qui contient `index.js`. Ce n'est pas la racine du dépôt : une installation par npm n'a pas de dépôt, et `--entry` peut désigner un build placé n'importe où.
-- Écriture du chemin : celle de `fs.realpathSync.native` côté daemon (`src/daemon/state-file.ts:36-38`), celle de `canonicalize` sans le préfixe `\\?\` côté relais. Sous Windows : lettre de lecteur, antislashs, casse du disque.
+- Écriture du chemin : celle de `fs.realpathSync.native` côté daemon (`canonicalCodeRoot` dans `src/daemon/state-file.ts`), celle de `canonicalize` sans le préfixe `\\?\` côté relais. Sous Windows : lettre de lecteur, antislashs, casse du disque.
 - `<racine8>` : les 8 premiers caractères hexadécimaux, en minuscules, du SHA-256 des octets UTF-8 de ce chemin.
 - Vecteur : `C:\Users\x\AiDex\build` donne `9096ec6b`. MESURÉ : `printf '%s' 'C:\Users\x\AiDex\build' | sha256sum | cut -c1-8` rend `9096ec6b`.
 - SUPPOSÉ : les deux fonctions rendent la même chaîne pour tout chemin (jonction, lecteur réseau, nom 8.3). Une divergence rendrait le daemon introuvable pour ses relais ; un test croisé sur le poste est à ajouter au lot du relais.
@@ -124,7 +124,7 @@ Force décisive : un second daemon est correct (§2.1), donc le port n'a pas à 
 **Identité du daemon.** Node n'a pas d'API d'heure de création de processus. RAPPORTÉ par le challenger : `performance.timeOrigin` et `Get-Process StartTime` diffèrent de 19,87 ms, donc une comparaison stricte échoue toujours. Deux preuves distinctes remplacent le `pid_start` de Koryphaios :
 
 - qui écoute : `CHALLENGE` porte `instance`, couvert par le MAC ; le relais exige qu'il égale celui du fichier ;
-- quel processus arrêter : le relais compare l'heure de création lue dans le noyau à `started_at_ms`, avec une tolérance de 2 s.
+- quel processus arrêter : le relais compare l'heure de création lue dans le noyau à `started_at_ms`, avec une tolérance de 2 s. Le daemon calcule `started_at_ms` comme `Date.now()` moins `process.uptime()`, arrondi à la milliseconde (`src/daemon/main.ts`, DÉDUIT).
 
 **Cas à l'ouverture, côté relais :**
 
@@ -146,7 +146,7 @@ Le relais ne tente jamais une connexion sans délai : le piège Windows des 2 s 
 
 ### 4.2 Trames
 
-Longueur `u32` little-endian, un octet de type, charge UTF-8. Charge maximale 16 Mio, 64 Kio avant authentification.
+Longueur `u32` little-endian, un octet de type, charge UTF-8. **La longueur compte l'octet de type et la charge** : elle vaut la taille de la charge plus 1, et une trame occupe 4 octets plus cette longueur (`write_frame` dans `relay/src/frame.rs`, `encodeFrame` dans `src/daemon/protocol.ts`, DÉDUIT). Une longueur nulle est une violation de protocole. Charge maximale 16 Mio, 64 Kio tant que le pair n'a pas prouvé la clé.
 
 | Type | Sens | Charge |
 |---|---|---|
@@ -159,7 +159,16 @@ Longueur `u32` little-endian, un octet de type, charge UTF-8. Charge maximale 16
 | `0x12 BYE` | relais vers daemon | `{reason}` |
 | `0x13 PING`, `0x14 PONG` | relais, daemon | vide |
 | `0x15 ERROR` | daemon vers relais | `{code, message}` |
-| `0x20 CONTROL` | CLI vers daemon | `{op: "status" \| "stop"}` |
+| `0x20 CONTROL` | CLI vers daemon, à la place de `HELLO` | `{op: "status" \| "stop"}` |
+| `0x20 CONTROL` | daemon vers CLI, réponse | `status` : `{ok: true, pid, instance, port, started_at_ms, uptime_ms, code_root, build_id, sessions, in_flight}` ; `stop` : `{ok: true, stopping: true}` |
+
+Après sa réponse `CONTROL`, le daemon ferme la connexion. Une opération inconnue reçoit `ERROR control_invalid`.
+
+Ordre des refus (`onAuth` et `onFirstFrame` dans `src/daemon/server.ts`, `parseHello` dans `src/daemon/session.ts`, DÉDUIT) :
+
+- avant la vérification du MAC du relais, toute anomalie ferme la connexion sans trame `ERROR` : un `ERROR` serait un oracle pour qui sonde le port ;
+- `proto_mismatch` n'est émis qu'après un MAC valide, quand aucune version n'est commune, ou quand `HELLO.proto` diffère de `AUTH_OK.proto` ;
+- tout autre refus de `HELLO` est `hello_invalid` : charge illisible, `code_root` différent, `cwd` non absolu, `tools_disable` mal typé, ou une trame qui n'est ni `HELLO` ni `CONTROL`.
 
 Codes d'`ERROR` : `proto_mismatch`, `hello_invalid`, `session_limit`, `shutting_down`, `control_invalid`.
 
@@ -169,7 +178,7 @@ Codes d'`ERROR` : `proto_mismatch`, `hello_invalid`, `session_limit`, `shutting_
 
 Un client non authentifié obtiendrait la lecture et l'écriture de tous les index, et `aidex_screenshot`. Un faux daemon pourrait renvoyer des résultats d'outil forgés dans le contexte d'un agent. Les deux sens sont donc prouvés ; le relais n'envoie `HELLO` qu'après le MAC du daemon ; les MAC couvrent la transcription.
 
-**Formule des MAC**, telle que le relais l'implémente (`relay/src/auth.rs:22-91`, DÉDUIT) :
+**Formule des MAC**, telle que le relais l'implémente (`mac`, `relay_mac` et `verify_daemon_mac` dans `relay/src/auth.rs`, DÉDUIT) :
 
 ```
 mac(role, parts) = base64url_sans_padding(
@@ -180,7 +189,7 @@ AUTH.mac    = mac("relay",  [daemon_nonce, relay_nonce, h(CHALLENGE), proto_min,
 AUTH_OK.mac = mac("daemon", [relay_nonce, daemon_nonce, h(CHALLENGE), h(AUTH), proto])
 ```
 
-- `clé` : les 32 octets obtenus en décodant les 64 caractères hexadécimaux du fichier de clé, jamais les 64 caractères eux-mêmes (`auth.rs:174-180`).
+- `clé` : les 32 octets obtenus en décodant les 64 caractères hexadécimaux du fichier de clé, jamais les 64 caractères eux-mêmes (`parse_key` dans `relay/src/auth.rs`).
 - Nonces : 32 octets aléatoires, transmis en base64url sans padding ; ils entrent dans le message signé sous leur forme texte.
 - `proto_min`, `proto_max`, `proto` : en décimal.
 - `h(CHALLENGE)` et `h(AUTH)` portent sur les octets exacts de la charge reçue, MAC compris pour `AUTH`. **Le daemon garde donc les octets bruts de `CHALLENGE` tel qu'il l'a émis et de `AUTH` tel qu'il l'a reçu** ; il ne les resérialise jamais avant de les hacher. Même contrainte côté relais.
@@ -197,7 +206,7 @@ Un fichier de vecteurs partagé fait foi pour les deux implémentations : `relay
 - **Une clé exposée n'est pas réparée, elle est régénérée.** Si le relais trouve une DACL ouverte, un mode trop large, ou un propriétaire qui n'est pas l'utilisateur courant (Windows comme unix), il écrit une clé neuve, protégée dès sa création. Raison : une clé qu'un autre compte a pu lire est compromise pour tout le passé, et resserrer les droits ne retire rien à qui l'a déjà lue ni à qui tient déjà un handle ouvert. Le relais relit la clé sur disque à chaque ouverture, jamais depuis sa mémoire.
 - Conséquence d'une régénération : le daemon en place garde l'ancienne clé et refuse le nouveau MAC. Le relais part en course de lancement et un daemon neuf réécrit le fichier d'état. L'ancien daemon est de trop une fois : il se retire seul selon la règle du daemon en trop (§6.1), au plus tard à l'inactivité.
 - SUPPOSÉ, à vérifier dans le relais : deux relais qui régénèrent en même temps ne doivent pas laisser deux clés en circulation. Le remplacement se fait par renommage atomique ; le perdant relit la clé du gagnant avant de s'authentifier.
-- Connexions non authentifiées : 16 au plus, 9 s au plus.
+- Deux bornes distinctes sur une connexion entrante. **Le plafond de 16** ne compte que les connexions qui n'ont pas encore reçu `AUTH_OK` ; une connexion qui a prouvé la clé n'y entre plus. **Le délai de 9 s** court de l'acceptation jusqu'à un `HELLO` accepté ou un `CONTROL` : une connexion authentifiée qui n'envoie ni l'un ni l'autre est coupée elle aussi.
 
 Menace couverte : un autre compte OS, un conteneur qui joint le loopback de l'hôte. Non couverte, par construction : un processus du même utilisateur.
 
@@ -229,7 +238,17 @@ Tranché par l'opérateur : pas de scellement en version 1 (§12, Q1).
 
 ### 4.5 Une connexion par session
 
-**DÉCISION : une connexion TCP persistante par relais.** Les requêtes parallèles d'une session y sont multiplexées par leur `id` JSON-RPC ; le daemon indexe les requêtes en vol par (connexion, `id`). Un `Server` du SDK MCP par connexion, sur un `RelayTransport`, au point d'insertion `src/server/mcp-server.ts:39-45`. `initialize` et `tools/list` sont servis par le fil principal. SUPPOSÉ : le SDK accepte plusieurs `Server` et un transport sur mesure.
+**DÉCISION : une connexion TCP persistante par relais.** Les requêtes parallèles d'une session y sont multiplexées par leur `id` JSON-RPC ; le daemon indexe les requêtes en vol par (connexion, `id`).
+
+**Requêtes en vol : un index, pas un compteur.** Chaque session tient l'ensemble des `id` de ses requêtes sans réponse, sous la forme du texte JSON de l'`id` (`1` et `"1"` sont distincts), dans `src/daemon/session.ts` (DÉDUIT).
+
+- Une entrée est retirée par la réponse qui porte cet `id`, ou par une notification `notifications/cancelled` qui le vise. Un compteur fuirait : le SDK MCP n'envoie aucune réponse à une requête annulée (RAPPORTÉ par le developer du daemon), donc rien ne le décrémenterait.
+- Plafond : 32 par session. La 33e requête n'est pas exécutée et reçoit l'erreur JSON-RPC `-32000`, « this call was NOT executed, retry ». Une requête dont l'`id` est déjà dans l'index ne compte pas deux fois.
+- L'index est vidé à la fermeture de la session.
+
+Deux codes d'erreur portent donc « NOT executed » : `-32000` quand le daemon refuse (plafond atteint), `-32603` quand le relais abandonne un appel resté en file (§4.6). Le texte, pas le code, dit à l'agent qu'il peut rejouer.
+
+Un `Server` du SDK MCP par connexion, sur un `RelayTransport`, au point d'insertion `src/server/mcp-server.ts:39-45`. `initialize` et `tools/list` sont servis par le fil principal. SUPPOSÉ : le SDK accepte plusieurs `Server` et un transport sur mesure.
 
 ### 4.6 Coupure, reconnexion, rejeu d'`initialize`
 
@@ -241,7 +260,7 @@ Tranché par l'opérateur : pas de scellement en version 1 (§12, Q1).
 - **Appel dont l'écriture sur le socket a échoué** : remis en tête de file **seulement si aucun octet de la trame n'a été écrit**. Si un octet au moins est parti, l'appel est traité comme un appel en vol : erreur « may or may not have been executed ». Raison : après une écriture partielle ou un délai dépassé, l'état du socket n'est pas connu avec certitude, et un appel non idempotent ne se rejoue pas sur un doute. Trois conditions, toutes normatives :
   1. le relais écrit chaque trame directement sur le socket, sans tampon intermédiaire, et sait combien d'octets de la trame sont partis avant l'erreur ;
   2. le relais ferme la connexion après toute erreur d'écriture et ne la réutilise jamais : la suite du flux serait décalée ;
-  3. le daemon n'exécute une trame qu'une fois reçue entière (`src/daemon/protocol.ts:78`, DÉDUIT), et jette sans l'exécuter une trame incomplète restée en tampon à la fermeture de la connexion. Il ne tente jamais de resynchroniser un flux.
+  3. le daemon n'exécute une trame qu'une fois reçue entière (`FrameReader.push` dans `src/daemon/protocol.ts`, DÉDUIT), et jette sans l'exécuter une trame incomplète restée en tampon à la fermeture de la connexion. Il ne tente jamais de resynchroniser un flux.
 
   L'inverse n'est pas vrai : une écriture réussie ne prouve pas l'exécution, c'est le cas « en vol » ci-dessus.
 - Une trame `MCP` porte un message JSON-RPC sur une ligne, sans saut de ligne. Les requêtes en vol sont indexées par le texte JSON de leur `id` : `1` et `"1"` sont deux requêtes.
@@ -372,6 +391,7 @@ Toute sortie commence par le retrait du fichier d'état (§4.1).
 
 - **Inactivité** : `AIDEX_DAEMON_IDLE_SEC` secondes sans session (600 par défaut, 0 pour jamais). Fermer l'écoute, attendre les poignées de main en cours, recompter, sortir si zéro.
 - **Arrêt demandé** : refuser les nouvelles sessions, laisser finir les appels en vol et les tâches de fond (10 s au plus), puis fermer.
+- **`aidex daemon stop` vaut un redémarrage tant que des relais vivent, et c'est le comportement attendu.** Le daemon répond `{ok: true, stopping: true}`, ferme, et sort. Les relais des sessions ouvertes se reconnectent, l'un d'eux relance un daemon, tous rejouent `initialize`. Il ne faut pas l'empêcher : il n'y a pas de repli en cours de session (§6.2), donc un daemon qui resterait arrêté laisserait ces sessions sans outil. Le daemon ne reste arrêté que si aucune session n'est ouverte. Pour qu'une session n'utilise plus le daemon, la relancer avec `AIDEX_DAEMON=off`. `stop` et `restart` (§6.4) ont donc le même effet dès qu'une session existe.
 - **`aidex daemon stop` face à un daemon muet** : sans réponse à `CONTROL stop` en 5 s, la commande arrête le PID du fichier d'état, après le même contrôle de `started_at_ms` à 2 s près que le relais, puis retire le fichier. C'est le seul recours quand aucun relais n'est connecté (§6.2).
 - **Fermeture** : workers de modèle terminés, connexions `global.db` fermées, viewer et Log Hub arrêtés.
 - Un rejet non géré du fil principal est journalisé sans sortie. Un worker qui meurt est recréé ; son appel en vol reçoit une erreur.
