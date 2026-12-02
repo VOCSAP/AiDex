@@ -1,6 +1,7 @@
 /**
- * A tool worker: runs the tool calls the daemon sends it, one at a time, and
- * says when the background work a call left behind is over.
+ * A tool worker: runs the tool calls the daemon sends it, one at a time in the
+ * pool and several at once in the search and host workers, and says when the
+ * background work a call left behind is over.
  */
 
 import { isMainThread, parentPort, threadId, workerData, type MessagePort } from 'worker_threads';

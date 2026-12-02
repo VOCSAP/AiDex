@@ -21,6 +21,8 @@ export interface ModelManagerOptions {
     evictionWaitMs?: number;
     /** An embedding request without an answer after this long fails and its worker is terminated. */
     requestTimeoutMs?: number;
+    /** A request whose model has not loaded after this long fails and its worker is terminated. */
+    loadTimeoutMs?: number;
     workerUrl?: URL;
 }
 
@@ -31,6 +33,7 @@ export const MODEL_WORKER_DEFAULTS = {
     maxModelWorkers: 3,
     evictionWaitMs: 2000,
     requestTimeoutMs: 120_000,
+    loadTimeoutMs: 600_000,
 } as const;
 
 const SHUT_DOWN = 'the model workers are shut down';
@@ -53,6 +56,8 @@ interface Pending {
     reject: (error: Error) => void;
     /** Armed when the model worker starts the inference, so the model load is not counted. */
     timer?: NodeJS.Timeout;
+    /** Armed while the model has not loaded yet, so a stalled download does not hang the request. */
+    loadTimer?: NodeJS.Timeout;
 }
 
 interface Entry {
@@ -66,6 +71,7 @@ interface Entry {
     timer?: NodeJS.Timeout;
     /** A request outlasted its bound and the worker is being ended. */
     stuck?: boolean;
+    loaded?: boolean;
 }
 
 export interface ModelManagerStats {
@@ -101,7 +107,15 @@ export class ModelManager {
         if (texts.length > this.options.batchTextsThreshold) entry.inflated = true;
         return new Promise((resolve, reject) => {
             entry.nextId += 1;
-            entry.pending.set(entry.nextId, { resolve, reject });
+            const call: Pending = { resolve, reject };
+            if (!entry.loaded) {
+                call.loadTimer = setTimeout(
+                    () => this.onTimeout(entry, `the ${model.id} model did not load within ${this.options.loadTimeoutMs} ms`),
+                    this.options.loadTimeoutMs,
+                );
+                call.loadTimer.unref();
+            }
+            entry.pending.set(entry.nextId, call);
             entry.worker.postMessage({ id: entry.nextId, texts });
         });
     }
@@ -151,7 +165,7 @@ export class ModelManager {
         if (existing) return Promise.resolve(existing);
         const pending = this.starting.get(model.id);
         if (pending) return pending;
-        const made = this.makeRoom().then(() => this.ending.get(model.id)).then(() => {
+        const made = this.makeRoom().then(() => this.patiently(this.ending.get(model.id))).then(() => {
             if (this.closed) throw new Error(SHUT_DOWN);
             return this.start(model);
         });
@@ -176,11 +190,17 @@ export class ModelManager {
             throw new Error(`model worker limit reached: ${this.options.maxModelWorkers} workers, all busy`);
         }
         this.evicted += 1;
+        await this.patiently(this.terminate(victim));
+    }
+
+    /** Waits for a thread to end, evictionWaitMs at most. */
+    private async patiently(ended: Promise<void> | undefined): Promise<void> {
+        if (!ended) return;
         let giveUp: NodeJS.Timeout | undefined;
         const patience = new Promise<void>((resolve) => {
             giveUp = setTimeout(resolve, this.options.evictionWaitMs);
         });
-        await Promise.race([this.terminate(victim), patience]);
+        await Promise.race([ended, patience]);
         clearTimeout(giveUp);
     }
 
@@ -199,11 +219,17 @@ export class ModelManager {
         const call = entry.pending.get(reply.id);
         if (!call) return;
         if ('started' in reply) {
-            call.timer = setTimeout(() => this.onRequestTimeout(entry), this.options.requestTimeoutMs);
+            entry.loaded = true;
+            for (const other of entry.pending.values()) clearTimeout(other.loadTimer);
+            call.timer = setTimeout(
+                () => this.onTimeout(entry, `an embedding request did not answer within ${this.options.requestTimeoutMs} ms`),
+                this.options.requestTimeoutMs,
+            );
             call.timer.unref();
             return;
         }
         clearTimeout(call.timer);
+        clearTimeout(call.loadTimer);
         entry.pending.delete(reply.id);
         entry.lastUsed = Date.now();
         if ('error' in reply) call.reject(new Error(reply.error));
@@ -217,17 +243,18 @@ export class ModelManager {
         const cause = entry.lastError ? `: ${entry.lastError.message}` : '';
         for (const call of entry.pending.values()) {
             clearTimeout(call.timer);
+            clearTimeout(call.loadTimer);
             call.reject(new Error(`the ${entry.model.id} model worker exited with code ${code}${cause}`));
         }
         entry.pending.clear();
     }
 
     /** One stuck worker is one timeout; its replacement starts only once this thread has ended. */
-    private onRequestTimeout(entry: Entry): void {
+    private onTimeout(entry: Entry, cause: string): void {
         if (entry.stuck) return;
         entry.stuck = true;
         this.timeouts += 1;
-        entry.lastError = new Error(`an embedding request did not answer within ${this.options.requestTimeoutMs} ms`);
+        entry.lastError = new Error(cause);
         const ended = this.terminate(entry);
         this.ending.set(entry.model.id, ended);
         void ended.finally(() => {

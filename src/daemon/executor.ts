@@ -19,6 +19,8 @@ export interface RoutedCall {
     busyMs: number | null;
     /** Aborted when the client cancels the call or its session closes; a call still queued then never starts. */
     signal?: AbortSignal;
+    /** The tool's own bound, for executors without a bound of their own. */
+    timeoutMs?: number;
 }
 
 export interface Execution {

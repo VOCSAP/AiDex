@@ -6,7 +6,7 @@
 
 import type { Tool } from '@modelcontextprotocol/sdk/types.js';
 import type { Execution, Executor, ToolResult } from './executor.js';
-import { absolutize, cwdRelativeArgs, projectKey, routeOf, type Lane } from './routes.js';
+import { absolutize, callTimeoutOf, cwdRelativeArgs, projectKey, routeOf, type Lane } from './routes.js';
 
 export const LONG_LIMIT = 2;
 export const SEARCH_LIMIT = 8;
@@ -178,6 +178,7 @@ export class Router {
                     options: skipStaleReindex ? { skipStaleReindex: true } : {},
                     busyMs: route.busyMs ?? null,
                     signal: context.signal,
+                    timeoutMs: callTimeoutOf(route, args),
                 });
             } catch (err) {
                 releaseProject?.();

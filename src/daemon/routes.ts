@@ -19,10 +19,17 @@ export interface Route {
     exclusive?: boolean;
     /** A read that lists stale files instead of reindexing them while its project's write lane is busy. */
     skipStaleReindexWhenBusy?: boolean;
+    /** Longest the call may run before its worker is stopped; absent leaves it unbounded. */
+    timeoutMs?: number;
+    /** A numeric argument, in seconds, the call waits on purpose: it is added to timeoutMs. */
+    timeoutPlusSecondsArg?: string;
 }
 
 export const REINDEX_BUSY_MS = 250;
 export const WRITE_BUSY_MS = 1000;
+/** Above the interactive region selection (120 s) plus the post-processing steps (up to 70 s). */
+export const SCREENSHOT_TIMEOUT_MS = 200_000;
+export const WINDOWS_TIMEOUT_MS = 60_000;
 
 const read = (busyMs?: number): Route => ({ lane: 'read', busyMs });
 const write: Route = { lane: 'write', busyMs: WRITE_BUSY_MS };
@@ -57,8 +64,8 @@ export const ROUTES: Readonly<Record<string, Route>> = {
 
     init: { lane: 'long' },
     global_init: { lane: 'long', exclusive: true, noProjectLane: true },
-    screenshot: { lane: 'long', noProjectLane: true },
-    windows: { lane: 'long', noProjectLane: true },
+    screenshot: { lane: 'long', noProjectLane: true, timeoutMs: SCREENSHOT_TIMEOUT_MS, timeoutPlusSecondsArg: 'delay' },
+    windows: { lane: 'long', noProjectLane: true, timeoutMs: WINDOWS_TIMEOUT_MS },
     scan: { lane: 'long', noProjectLane: true },
 
     search: { lane: 'search' },
@@ -73,6 +80,13 @@ const UNKNOWN_TOOL: Route = write;
 export function routeOf(toolName: string): Route {
     const short = toolName.startsWith(TOOL_PREFIX) ? toolName.slice(TOOL_PREFIX.length) : toolName;
     return Object.hasOwn(ROUTES, short) ? ROUTES[short]! : UNKNOWN_TOOL;
+}
+
+export function callTimeoutOf(route: Route, args: Record<string, unknown>): number | undefined {
+    if (route.timeoutMs === undefined) return undefined;
+    const extra = route.timeoutPlusSecondsArg === undefined ? undefined : args[route.timeoutPlusSecondsArg];
+    const seconds = typeof extra === 'number' && Number.isFinite(extra) && extra > 0 ? extra : 0;
+    return route.timeoutMs + seconds * 1000;
 }
 
 /** Path arguments that are not named `path`, by tool name without prefix. */

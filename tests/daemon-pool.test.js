@@ -5,7 +5,10 @@
  * them.
  */
 
-import { mkdirSync, readFileSync, writeFileSync } from 'fs';
+import { getEventListeners } from 'events';
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { createServer } from 'net';
+import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { MessageChannel } from 'worker_threads';
 import { fileURLToPath, pathToFileURL } from 'url';
@@ -14,7 +17,7 @@ import { BUILD_URL } from './helpers/build-probe.js';
 import { control, makeHome, openSession, removeHome, rpc, startDaemon } from './helpers/daemon-harness.js';
 
 const at = (name) => import(new URL(name, BUILD_URL).href);
-const { Pool, EphemeralExecutor, LaneExecutor, parseWorkerCeiling, POOL_DEFAULTS } = await at('daemon/pool.js');
+const { Pool, EphemeralExecutor, LaneExecutor, SharedWorkerExecutor, WorkerBootTimeout, parseWorkerCeiling, POOL_DEFAULTS } = await at('daemon/pool.js');
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const FAKE = pathToFileURL(join(HERE, 'helpers', 'fake-pool-worker.js'));
@@ -239,6 +242,46 @@ describe('a call that never returns, a worker that dies', () => {
         expect(pool.stats().created).toBe(2);
         expect(pool.stats().workers).toHaveLength(0);
     });
+
+    test('calls refused because no worker could start leave no listener on their signal', async () => {
+        const pool = new Pool({ workerUrl: FAKE, log: () => {}, workerData: { bootCrash: true } });
+        open.push(pool);
+        const controller = new AbortController();
+        await expect(pool.run(call('echo', {}, { signal: controller.signal }))).rejects.toThrow(/no tool worker could be started/);
+        expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0);
+    });
+});
+
+describe('why the pool did not start', () => {
+    test('a worker that exits before ready is reported as such, not as slow', async () => {
+        const pool = new Pool({ workerUrl: FAKE, log: () => {}, workerData: { bootCrash: true } });
+        open.push(pool);
+        const err = await pool.start().then(() => undefined, (e) => e);
+        expect(err).toBeInstanceOf(Error);
+        expect(err).not.toBeInstanceOf(WorkerBootTimeout);
+        expect(err.message).toMatch(/exited with code 9 before it was ready/);
+    });
+
+    test('a worker still alive but not ready in time is reported as a boot timeout', async () => {
+        const pool = new Pool({ workerUrl: FAKE, log: () => {}, bootTimeoutMs: 300, workerData: { bootDelayMs: 5000 } });
+        open.push(pool);
+        const err = await pool.start().then(() => undefined, (e) => e);
+        expect(err).toBeInstanceOf(WorkerBootTimeout);
+        expect(err.message).toMatch(/did not report ready within 300 ms/);
+    });
+
+    test('when one worker exits and the other is too slow, the exit is what is reported', async () => {
+        const marker = join(tmpdir(), `aidex-crash-once-${process.pid}-${Date.now()}`);
+        try {
+            const pool = new Pool({ workerUrl: FAKE, log: () => {}, bootTimeoutMs: 300, workerData: { crashOnceFile: marker, bootDelayMs: 5000 } });
+            open.push(pool);
+            const err = await pool.start().then(() => undefined, (e) => e);
+            expect(err).not.toBeInstanceOf(WorkerBootTimeout);
+            expect(err.message).toMatch(/exited with code 9 before it was ready/);
+        } finally {
+            rmSync(marker, { force: true });
+        }
+    });
 });
 
 describe('a worker stopped after a timeout', () => {
@@ -287,6 +330,23 @@ describe('a worker stopped after a timeout', () => {
         expect(Date.now() - started).toBeLessThan(800);
         expect(body(served).thread).toBeGreaterThan(0);
         expect(pool.stats().created).toBe(2);
+    });
+
+    test('workers being stopped count against the ceiling: only the floor is refilled past it', async () => {
+        const pool = await makePool({ min: 2, max: 3, spawnWaitMs: 50, callTimeoutMs: 300, backgroundWaitMs: 4000 });
+        await Promise.all([pool.run(call('never_ends')), pool.run(call('never_ends'))]);
+        expect(pool.stats().workers.map((w) => w.calls)).toEqual([1, 1]);
+        const hung = await Promise.all([pool.run(call('hang')), pool.run(call('hang'))]);
+        for (const execution of hung) expect(text(execution)).toMatch(/did not answer within 300 ms/);
+        await sleep(200);
+        const served = [0, 1, 2].map(() => pool.run(call('sleep', { ms: 200 })));
+        await sleep(130);
+        const stats = pool.stats();
+        expect(stats.created).toBe(4);
+        expect(stats.workers).toHaveLength(4);
+        expect(stats.queued).toBe(1);
+        for (const execution of await Promise.all(served)) expect(body(execution).slept).toBe(200);
+        expect(pool.stats().created).toBe(4);
     });
 });
 
@@ -437,6 +497,25 @@ describe('the long lane', () => {
         expect(executor.liveCount).toBe(0);
     });
 
+    test('a long call past the bound of its tool gets an error naming it, and its worker ends', async () => {
+        const executor = new EphemeralExecutor({ workerUrl: FAKE, closeWaitMs: 500 });
+        open.push(executor);
+        const started = Date.now();
+        const execution = await executor.run(call('hang', {}, { lane: 'long', timeoutMs: 300 }));
+        expect(Date.now() - started).toBeLessThan(2000);
+        expect(text(execution)).toMatch(/aidex_hang did not answer within 300 ms/);
+        await execution.background;
+        await sleep(100);
+        expect(executor.liveCount).toBe(0);
+    });
+
+    test('a long call without a bound of its own is never stopped', async () => {
+        const executor = new EphemeralExecutor({ workerUrl: FAKE, closeWaitMs: 500 });
+        open.push(executor);
+        const execution = await executor.run(call('sleep', { ms: 700 }, { lane: 'long' }));
+        expect(body(execution).slept).toBe(700);
+    });
+
     test('a long call in progress does not delay a short call', async () => {
         const pool = await makePool();
         const executor = new EphemeralExecutor({ workerUrl: FAKE, closeWaitMs: 500 });
@@ -484,6 +563,69 @@ describe('sending a call to the executor of its lane', () => {
         seen.length = 0;
         await lanes.close();
         expect(seen.filter(([, what]) => what === 'close').map(([tag]) => tag).sort()).toEqual(['long', 'pool', 'thread', 'thread2']);
+    });
+});
+
+describe('one shared worker for a lane', () => {
+    const shared = (options = {}) => {
+        const executor = new SharedWorkerExecutor({ workerUrl: FAKE, closeWaitMs: 500, ...options });
+        open.push(executor);
+        return executor;
+    };
+
+    test('no worker exists before the first call, then every call runs in that one thread, several at a time', async () => {
+        const executor = shared();
+        expect(executor.created).toBe(0);
+        expect(await executor.ping()).toBeNull();
+        const started = Date.now();
+        const answers = await Promise.all([1, 2, 3].map(() => executor.run(call('sleep', { ms: 400 }, { lane: 'search' }))));
+        expect(Date.now() - started).toBeLessThan(1000);
+        const threads = new Set(answers.map((a) => body(a).thread));
+        expect(threads.size).toBe(1);
+        expect(await executor.ping()).toBe([...threads][0]);
+        expect(executor.created).toBe(1);
+    });
+
+    test('a worker that dies fails every call it was running, and the next call gets a new thread', async () => {
+        const executor = shared();
+        const first = body(await executor.run(call('echo', {}, { lane: 'host' }))).thread;
+        const slow = executor.run(call('sleep', { ms: 2000 }, { lane: 'host' }));
+        await sleep(50);
+        const crashed = await executor.run(call('crash', {}, { lane: 'host' }));
+        expect(text(crashed)).toMatch(/exited with code 7 during the call/);
+        expect(text(await slow)).toMatch(/exited with code 7 during the call/);
+        const next = body(await executor.run(call('echo', {}, { lane: 'host' }))).thread;
+        expect(next).not.toBe(first);
+        expect(executor.created).toBe(2);
+    });
+
+    test('it is not retired when idle', async () => {
+        const executor = shared();
+        const first = body(await executor.run(call('echo', {}, { lane: 'host' }))).thread;
+        await sleep(300);
+        expect(body(await executor.run(call('echo', {}, { lane: 'host' }))).thread).toBe(first);
+        expect(executor.created).toBe(1);
+    });
+
+    test('a worker that cannot start fails the call, and the next call tries a new one', async () => {
+        const executor = shared({ workerData: { bootCrash: true } });
+        await expect(executor.run(call('echo', {}, { lane: 'host' }))).rejects.toThrow(/exited with code 9 before it was ready/);
+        await expect(executor.run(call('echo', {}, { lane: 'host' }))).rejects.toThrow(/before it was ready/);
+        expect(executor.created).toBe(2);
+    });
+
+    test('closing waits for the background work in flight, up to its bound, then ends the thread', async () => {
+        const executor = new SharedWorkerExecutor({ workerUrl: FAKE, closeWaitMs: 2000 });
+        const execution = await executor.run(call('background', { ms: 400 }, { lane: 'host' }));
+        let backgroundDone = false;
+        void execution.background.then(() => { backgroundDone = true; });
+        const started = Date.now();
+        await executor.close();
+        expect(backgroundDone).toBe(true);
+        expect(Date.now() - started).toBeGreaterThanOrEqual(300);
+        expect(Date.now() - started).toBeLessThan(1500);
+        expect(await executor.ping()).toBeNull();
+        await expect(executor.run(call('echo', {}, { lane: 'host' }))).rejects.toThrow(/shutting down/);
     });
 });
 
@@ -652,6 +794,20 @@ describe('the daemon process under concurrent sessions', () => {
         s.client.close();
         holder.kill();
     }, 60000);
+
+    test('a search embeds its query in the one model worker of the daemon, never in the search worker', async () => {
+        const s = await openSession(daemon, { hello: { cwd: alpha } });
+        const embedsBefore = daemonLines().filter((l) => l.event === 'embed').length;
+        await toolCall(s.client, 1, 'aidex_search', { query: 'alpha function', path: '.', llm: 'off' });
+        const lines = daemonLines();
+        const loads = lines.filter((l) => l.event === 'load');
+        expect(loads).toHaveLength(1);
+        expect(lines.filter((l) => l.event === 'embed').length).toBeGreaterThan(embedsBefore);
+        const { body: status } = await control(daemon, 'status');
+        expect(status.search_worker.thread).toEqual(expect.any(Number));
+        expect(status.search_worker.thread).not.toBe(loads[0].thread);
+        s.client.close();
+    }, 60000);
 });
 
 describe('the daemon process', () => {
@@ -723,4 +879,174 @@ describe('the daemon process', () => {
         expect(status.models).toMatchObject({ workers: [], created: 0, evicted: 0, timeouts: 0 });
         expect(status.pool).toMatchObject({ min: 2, max: 4, queued: 0 });
     });
+});
+
+const freePort = () => new Promise((resolve, reject) => {
+    const server = createServer();
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+        const { port } = server.address();
+        server.close(() => resolve(port));
+    });
+});
+
+const portIsFree = (port) => new Promise((resolve) => {
+    const server = createServer();
+    server.once('error', () => resolve(false));
+    server.listen(port, '127.0.0.1', () => server.close(() => resolve(true)));
+});
+
+const LANE_STUB_LOG = `
+import { appendFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { isMainThread, threadId } from 'node:worker_threads';
+export const log = (entry) => appendFileSync(join(process.env.STUB_LOG_DIR, 'lanes.log'), JSON.stringify({ pid: process.pid, thread: threadId, main: isMainThread, ...entry }) + '\\n');
+`;
+
+const SEARCH_STUB = `
+import { log } from 'aidex-lane-stub-log';
+export function getEmbeddings() {
+  return {
+    async searchWithTelemetry({ query }) {
+      log({ event: 'search', query, start: Date.now() });
+      if (query === 'slow') await new Promise((resolve) => setTimeout(resolve, 1500));
+      return { hits: [], telemetry: { translateRan: false, expandRan: false, rerankRan: false, queriesUsed: [query] } };
+    },
+  };
+}
+`;
+
+const VIEWER_STUB = `
+import { log } from 'aidex-lane-stub-log';
+export async function startViewer(projectPath, initialTab, options) {
+  log({ event: 'startViewer', tab: initialTab ?? null, options: options ?? null });
+  return 'viewer stub';
+}
+export function stopViewer() { return 'viewer stub stopped'; }
+export function broadcastFocusTab() {}
+export function broadcastTaskUpdate() {}
+export function broadcastLogEntry() {}
+export function broadcastPanelUpdate() {}
+export function broadcastPanelClear() {}
+export function isViewerServingProject() { return false; }
+export function isViewerRunning() { return false; }
+`;
+
+const LANE_HOOKS = `
+const stubs = ${JSON.stringify({ log: LANE_STUB_LOG, search: SEARCH_STUB, viewer: VIEWER_STUB })};
+const asUrl = (source) => 'data:text/javascript,' + encodeURIComponent(source);
+export async function resolve(specifier, context, next) {
+  if (specifier === 'aidex-lane-stub-log') return { url: asUrl(stubs.log), shortCircuit: true };
+  if (specifier === '../embeddings/index.js' && /server\\/tools\\.js$/.test(context.parentURL ?? '')) return { url: asUrl(stubs.search), shortCircuit: true };
+  const resolved = await next(specifier, context);
+  if (/\\/viewer\\/server\\.js$/.test(resolved.url)) return { url: asUrl(stubs.viewer), shortCircuit: true };
+  return resolved;
+}
+`;
+
+describe('the search and host workers of the daemon process', () => {
+    let home;
+    let daemon;
+    let project;
+
+    beforeAll(async () => {
+        home = makeHome();
+        writeFileSync(join(home, 'lane-hooks.mjs'), LANE_HOOKS);
+        writeFileSync(join(home, 'lane-register.mjs'), `import { register } from 'node:module';\nregister(${JSON.stringify(pathToFileURL(join(home, 'lane-hooks.mjs')).href)});\n`);
+        project = join(home, 'proj');
+        mkdirSync(join(project, 'src'), { recursive: true });
+        writeFileSync(join(project, 'src', 'a.ts'), 'export function projFn(): number { return 1; }\n');
+        writeFileSync(join(home, 'register-project.mjs'), `
+            const { GlobalDatabase } = await import(${JSON.stringify(new URL('db/global-database.js', BUILD_URL).href)});
+            const db = new GlobalDatabase();
+            db.registerProject(${JSON.stringify(project)}, 'proj', { languages: ['typescript'], files: 1, items: 1, methods: 1, types: 0, sizeBytes: 1 });
+            db.close();
+        `);
+        const { spawnSync } = await import('child_process');
+        const { NODE_BIN } = await import('./helpers/daemon-harness.js');
+        const made = spawnSync(NODE_BIN, [join(home, 'register-project.mjs')], {
+            env: { ...process.env, HOME: home, USERPROFILE: home },
+            encoding: 'utf-8',
+        });
+        if (made.status !== 0) throw new Error(`cannot register the project: ${made.stderr}`);
+        daemon = await startDaemon(home, {
+            env: {
+                NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --import ${pathToFileURL(join(home, 'lane-register.mjs')).href}`.trim(),
+                STUB_LOG_DIR: home,
+            },
+        });
+    }, 60000);
+
+    afterAll(async () => {
+        await daemon?.stop();
+        removeHome(home);
+    });
+
+    const laneLines = (event) => readFileSync(join(home, 'lanes.log'), 'utf-8').trim().split('\n').filter(Boolean)
+        .map((l) => JSON.parse(l)).filter((l) => l.pid === daemon.child.pid && l.event === event);
+    const callTool = (client, id, name, args) =>
+        rpc(client, { id, method: 'tools/call', params: { name, arguments: args } }, 60000);
+    const poolCalls = (s) => s.pool.workers.reduce((n, w) => n + w.calls, 0);
+
+    test('searches run several at a time in the one search worker, off the daemon thread and the pool, and do not hold up a short call', async () => {
+        const a = await openSession(daemon, { hello: { cwd: project } });
+        const b = await openSession(daemon, { hello: { cwd: project } });
+        const before = (await control(daemon, 'status')).body;
+        const started = Date.now();
+        const searches = [1, 2, 3].map((id) => callTool(a.client, id, 'aidex_search', { query: 'slow', path: '.' }));
+        await sleep(200);
+        const quickStart = Date.now();
+        await callTool(b.client, 1, 'aidex_status', {});
+        const quick = Date.now() - quickStart;
+        await Promise.all(searches);
+        const allMs = Date.now() - started;
+        const after = (await control(daemon, 'status')).body;
+        const searchesRan = laneLines('search');
+        expect(searchesRan).toHaveLength(3);
+        expect(new Set(searchesRan.map((l) => l.thread)).size).toBe(1);
+        expect(searchesRan[0].main).toBe(false);
+        expect(after.search_worker.thread).toBe(searchesRan[0].thread);
+        expect(after.pool.alive_threads).not.toContain(searchesRan[0].thread);
+        expect(poolCalls(after) - poolCalls(before)).toBe(1);
+        expect(allMs).toBeLessThan(3500);
+        expect(quick).toBeLessThan(800);
+        a.client.close();
+        b.client.close();
+    }, 60000);
+
+    test('viewer and settings start the viewer in the host worker, never asking it to exit with its last client', async () => {
+        const { client } = await openSession(daemon, { hello: { cwd: project } });
+        await callTool(client, 1, 'aidex_init', { path: '.' });
+        await callTool(client, 2, 'aidex_viewer', { path: '.' });
+        await callTool(client, 3, 'aidex_settings', { path: '.', open: true });
+        const status = (await control(daemon, 'status')).body;
+        const starts = laneLines('startViewer');
+        expect(starts.map((l) => l.tab)).toEqual([null, 'settings']);
+        for (const start of starts) {
+            expect(start.options?.exitOnLastClientClose).toBeFalsy();
+            expect(start.main).toBe(false);
+            expect(start.thread).toBe(status.host_worker.thread);
+        }
+        expect(status.host_worker.thread).not.toBe(status.search_worker.thread);
+        expect(status.pool.alive_threads).not.toContain(status.host_worker.thread);
+        client.close();
+    }, 60000);
+
+    test('two sessions share one Log Hub, and stopping the daemon frees its port', async () => {
+        const port = await freePort();
+        const a = await openSession(daemon, { hello: { cwd: project } });
+        const b = await openSession(daemon, { hello: { cwd: project } });
+        const started = JSON.stringify(await callTool(a.client, 1, 'aidex_log', { action: 'init', port }));
+        expect(started).toContain(String(port));
+        const seen = JSON.stringify(await callTool(b.client, 1, 'aidex_log', { action: 'status' }));
+        expect(seen).toContain(String(port));
+        expect(seen).not.toContain('not initialized');
+        expect((await control(daemon, 'status')).body.host_worker.created).toBe(1);
+        expect(await portIsFree(port)).toBe(false);
+        a.client.close();
+        b.client.close();
+        await daemon.stop();
+        daemon = null;
+        expect(await portIsFree(port)).toBe(true);
+    }, 60000);
 });

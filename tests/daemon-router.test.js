@@ -147,6 +147,38 @@ describe('lane table', () => {
     });
 });
 
+describe('a bound of its own for screenshot and windows', () => {
+    test('screenshot gets its bound plus its delay, windows its bound, and the other long calls none', () => {
+        const bound = (name, args = {}) => routes.callTimeoutOf(routes.routeOf(`aidex_${name}`), args);
+        expect(bound('screenshot')).toBe(routes.SCREENSHOT_TIMEOUT_MS);
+        expect(bound('screenshot', { delay: 5 })).toBe(routes.SCREENSHOT_TIMEOUT_MS + 5000);
+        for (const delay of [-3, Number.NaN, '5', null]) expect(bound('screenshot', { delay })).toBe(routes.SCREENSHOT_TIMEOUT_MS);
+        expect(bound('windows', { delay: 5 })).toBe(routes.WINDOWS_TIMEOUT_MS);
+        for (const name of ['init', 'scan', 'global_init', 'query', 'update', 'search', 'viewer']) expect(bound(name)).toBeUndefined();
+    });
+
+    test('the screenshot bound is above the interactive region selection plus its post-processing', () => {
+        expect(routes.SCREENSHOT_TIMEOUT_MS).toBeGreaterThan(120_000 + 70_000);
+    });
+
+    test('the router hands the bound of the call to its executor', async () => {
+        const { exec, call } = setup();
+        void call('screenshot', { delay: 2 });
+        void call('windows', {});
+        void call('init', { path: P });
+        await sleep(20);
+        const byName = Object.fromEntries(exec.started.map((c) => [c.name, c.timeoutMs]));
+        expect(byName).toEqual({
+            aidex_screenshot: routes.SCREENSHOT_TIMEOUT_MS + 2000,
+            aidex_windows: routes.WINDOWS_TIMEOUT_MS,
+        });
+        exec.finishAll();
+        await sleep(20);
+        expect(exec.started.find((c) => c.name === 'aidex_init').timeoutMs).toBeUndefined();
+        exec.finishAll();
+    });
+});
+
 describe('arguments relative to the cwd', () => {
     test('the set comes from the declared schemas: every path property, plus the four named ones', () => {
         const tools = declaredTools();
@@ -864,6 +896,49 @@ describe('a session that closes', () => {
 
     test('a finished call leaves no listener on the session, so calls do not pile up on it', () => {
         expect(sessionClose().listenersAfterCalls).toBe(0);
+    });
+});
+
+const MANY_IN_FLIGHT_PROBE = `
+const B = process.env.AIDEX_BUILD_URL;
+const { Session } = await import(B + 'daemon/session.js');
+const { Router } = await import(B + 'daemon/router.js');
+const { FrameType } = await import(B + 'daemon/protocol.js');
+const { getEventListeners } = await import('node:events');
+const warnings = [];
+process.on('warning', (w) => warnings.push(w.name));
+const open = [];
+const executor = {
+    run() {
+        return new Promise((done) => open.push(() => done({ result: { content: [{ type: 'text', text: 'ok' }] }, background: Promise.resolve() })));
+    },
+    async close() {},
+};
+const tool = (name) => ({ name, inputSchema: { type: 'object', properties: { path: { type: 'string' } } } });
+const router = new Router(executor, { tools: [tool('aidex_query')], log: () => {} });
+const session = new Session('s1', { proto: 1, code_root: 'x', cwd: process.env.PROBE_WORK, tools_disable: '' }, () => {}, router);
+await session.open();
+const frame = (body) => ({ type: FrameType.MCP, payload: Buffer.from(JSON.stringify({ jsonrpc: '2.0', ...body })) });
+const tick = () => new Promise((r) => setTimeout(r, 50));
+session.handleFrame(frame({ id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 't', version: '0' } } }));
+await tick();
+session.handleFrame(frame({ method: 'notifications/initialized' }));
+for (let id = 100; id < 120; id += 1) {
+    session.handleFrame(frame({ id, method: 'tools/call', params: { name: 'aidex_query', arguments: { path: 'p' + id, term: 'x' } } }));
+}
+await tick();
+const inFlight = getEventListeners(session.closing.signal, 'abort').length;
+for (const finish of open.splice(0)) finish();
+await tick();
+await new Promise((r) => setImmediate(r));
+console.log('PROBE_RESULT ' + JSON.stringify({ inFlight, warnings }));
+`;
+
+describe('a session with many calls in flight', () => {
+    test('twenty calls in flight on one session raise no listener-leak warning', () => {
+        const r = runProbe(MANY_IN_FLIGHT_PROBE);
+        expect(r.inFlight).toBe(20);
+        expect(r.warnings).not.toContain('MaxListenersExceededWarning');
     });
 });
 

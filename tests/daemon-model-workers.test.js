@@ -246,10 +246,10 @@ describe('a request that does not answer', () => {
 
     test('the bound starts when the inference starts: a slow model load does not fail the request', () => {
         const r = probe(`
-            const manager = new ModelManager({ requestTimeoutMs: 300 });
+            const manager = new ModelManager({ requestTimeoutMs: 800 });
             const first = await settle(manager.embed(jina, ['fast']));
             await finish(manager, { ok: first.ok, error: first.error ?? null, timeouts: manager.stats().timeouts });
-        `, { STUB_LOAD_MS: '900' });
+        `, { STUB_LOAD_MS: '2000' });
         expect(r).toEqual({ ok: true, error: null, timeouts: 0 });
     }, 120000);
 
@@ -278,6 +278,61 @@ describe('a request that does not answer', () => {
         expect(r.nextOk).toBe(true);
         expect(r.starts).toHaveLength(2);
         expect(r.starts[1]).toBeGreaterThanOrEqual(900);
+    }, 120000);
+
+    test('the replacement of a stuck worker that is slow to end waits evictionWaitMs at most', () => {
+        const r = probe(`
+            const manager = new ModelManager({ requestTimeoutMs: 300, evictionWaitMs: 400, workerUrl });
+            const t0 = Date.now();
+            slowTerminate(3000);
+            const stuck = settle(manager.embed(jina, ['SLOW']));
+            await sleep(450);
+            const next = await settle(manager.embed(jina, ['fast']));
+            restoreTerminate();
+            const starts = boots().map((b) => b.t - t0);
+            await finish(manager, { nextOk: next.ok, starts });
+        `);
+        expect(r.nextOk).toBe(true);
+        expect(r.starts).toHaveLength(2);
+        expect(r.starts[1]).toBeGreaterThanOrEqual(750);
+        expect(r.starts[1]).toBeLessThan(1800);
+    }, 120000);
+
+    test('a model that never finishes loading fails its request after the load bound and its worker is ended', () => {
+        const r = probe(`
+            const manager = new ModelManager({ loadTimeoutMs: 400 });
+            const started = Date.now();
+            const stalled = await settle(manager.embed(jina, ['fast']));
+            const waited = Date.now() - started;
+            await finish(manager, { stalled, waited, workers: manager.stats().workers.length, timeouts: manager.stats().timeouts });
+        `, { STUB_LOAD_MS: '5000' });
+        expect(r.stalled.ok).toBe(false);
+        expect(r.stalled.error).toMatch(/jina-code model did not load within 400 ms/);
+        expect(r.waited).toBeLessThan(2500);
+        expect(r.workers).toBe(0);
+        expect(r.timeouts).toBe(1);
+    }, 120000);
+
+    test('a load that fails at once leaves no load bound behind to stop the worker later', () => {
+        const r = probe(`
+            const manager = new ModelManager({ loadTimeoutMs: 400 });
+            const failed = await settle(manager.embed(jina, ['a']));
+            await sleep(700);
+            await finish(manager, { failed: failed.ok, workers: manager.stats().workers.length, timeouts: manager.stats().timeouts });
+        `, { STUB_FAIL_ONCE: '1' });
+        expect(r).toEqual({ failed: false, workers: 1, timeouts: 0 });
+    }, 120000);
+
+    test('once the model has loaded, a request queued behind an inference is not failed by the load bound', () => {
+        const r = probe(`
+            const manager = new ModelManager({ loadTimeoutMs: 600, requestTimeoutMs: 5000 });
+            const both = await Promise.all([settle(manager.embed(jina, ['a'])), settle(manager.embed(jina, ['b']))]);
+            const slow = settle(manager.embed(jina, ['SLOW']));
+            await sleep(100);
+            const later = await Promise.all([slow, settle(manager.embed(jina, ['c']))]);
+            await finish(manager, { both: both.map((b) => b.ok), later: later.map((l) => l.ok), timeouts: manager.stats().timeouts });
+        `, { STUB_LOAD_MS: '300', STUB_EMBED_MS: '500' });
+        expect(r).toEqual({ both: [true, true], later: [true, true], timeouts: 0 });
     }, 120000);
 
     test('an answer in time clears its timer', () => {

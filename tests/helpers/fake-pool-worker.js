@@ -8,13 +8,25 @@
  *   aidex_crash       ends the worker thread
  *   aidex_background  answers at once, reports its background work over after args.ms
  *   aidex_never_ends  answers at once, never reports its background work over
+ *
+ * workerData.crashOnceFile: the first worker to create that file exits before ready.
  */
 
-import { existsSync } from 'node:fs';
+import { closeSync, existsSync, openSync } from 'node:fs';
 import { parentPort, threadId, workerData } from 'node:worker_threads';
 
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+if (workerData.crashOnceFile) {
+    let first = false;
+    try {
+        closeSync(openSync(workerData.crashOnceFile, 'wx'));
+        first = true;
+    } catch (err) {
+        if (err.code !== 'EEXIST') throw err;
+    }
+    if (first) process.exit(9);
+}
 if (workerData.bootDelayMs) await wait(workerData.bootDelayMs);
 if (workerData.bootCrash) process.exit(9);
 if (workerData.bootCrashFile && existsSync(workerData.bootCrashFile)) process.exit(9);

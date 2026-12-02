@@ -3,6 +3,7 @@
  * to a transport that speaks MCP frames.
  */
 
+import { setMaxListeners } from 'events';
 import { isAbsolute } from 'path';
 import type { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
@@ -161,6 +162,7 @@ export class Session {
         maxInFlight?: number,
     ) {
         this.transport = new RelayTransport((json) => this.send(FrameType.MCP, json), maxInFlight);
+        setMaxListeners((maxInFlight ?? MAX_IN_FLIGHT) + 1, this.closing.signal);
         this.server = buildMcpServer({
             toolsDisable: hello.tools_disable,
             callTool: (name, args, signal) => this.callOnce(router, name, args, signal),

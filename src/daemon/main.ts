@@ -51,11 +51,8 @@ export async function runDaemon(): Promise<void> {
     const { ModelManager } = await import('./model-manager.js');
     const { remoteEmbedderFactory } = await import('./remote-embedder.js');
     const { setEmbedderFactory } = await import('../embeddings/embedder.js');
-    const { freeLogHub } = await import('../loghub/log-server.js');
-    const { stopViewer } = await import('../viewer/server.js');
 
-    const { InThreadExecutor } = await import('./executor.js');
-    const { EphemeralExecutor, LaneExecutor, Pool, parseWorkerCeiling } = await import('./pool.js');
+    const { EphemeralExecutor, LaneExecutor, Pool, SharedWorkerExecutor, WorkerBootTimeout, parseWorkerCeiling } = await import('./pool.js');
     const { Router } = await import('./router.js');
     const { declaredTools } = await import('../server/tools.js');
 
@@ -67,19 +64,21 @@ export async function runDaemon(): Promise<void> {
     const connectModels = () => models.connect();
     const pool = new Pool({ max: ceiling.max, connectModels });
     const longCalls = new EphemeralExecutor({ connectModels });
-    const inThread = new InThreadExecutor();
+    const searchCalls = new SharedWorkerExecutor({ connectModels });
+    const hostCalls = new SharedWorkerExecutor({ connectModels });
     try {
         await pool.start();
     } catch (err) {
-        console.error(
-            `aidex daemon: the tool workers do not start under ${process.execPath} (node ${process.version}): ${(err as Error).message}\n`
-            + 'Set AIDEX_NODE to the node binary the addons were built for, or run npm rebuild.',
-        );
+        const slow = err instanceof WorkerBootTimeout;
+        console.error(slow
+            ? `aidex daemon: the tool workers are too slow to start: ${(err as Error).message}`
+            : `aidex daemon: the tool workers do not start under ${process.execPath} (node ${process.version}): ${(err as Error).message}\n`
+                + 'Set AIDEX_NODE to the node binary the addons were built for, or run npm rebuild.');
         await pool.close();
         await models.close();
-        process.exit(EXIT_ADDONS);
+        process.exit(slow ? 1 : EXIT_ADDONS);
     }
-    const executor = new LaneExecutor({ read: pool, write: pool, long: longCalls, search: inThread, host: inThread });
+    const executor = new LaneExecutor({ read: pool, write: pool, long: longCalls, search: searchCalls, host: hostCalls });
     const router = new Router(executor, { tools: declaredTools() });
 
     process.on('unhandledRejection', (reason) => {
@@ -93,8 +92,6 @@ export async function runDaemon(): Promise<void> {
         await server.close();
         await executor.close();
         await models.close();
-        freeLogHub();
-        stopViewer();
         process.exit(0);
     };
     const server = await startDaemonServer({
@@ -107,6 +104,8 @@ export async function runDaemon(): Promise<void> {
         extraStatus: async () => ({
             pool: { ...pool.stats(), alive_threads: await pool.pingAll().catch(() => null) },
             long_workers: { live: longCalls.liveCount, created: longCalls.created },
+            search_worker: { thread: await searchCalls.ping().catch(() => null), created: searchCalls.created },
+            host_worker: { thread: await hostCalls.ping().catch(() => null), created: hostCalls.created },
             models: models.stats(),
         }),
         onStopRequested: () => void stop(),
