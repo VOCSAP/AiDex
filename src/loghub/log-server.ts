@@ -9,7 +9,7 @@
 
 import express from 'express';
 import { createServer, type Server } from 'http';
-import { join, isAbsolute, dirname } from 'path';
+import { join, dirname, resolve } from 'path';
 import { existsSync, mkdirSync, writeFileSync } from 'fs';
 import BetterSqlite3 from 'better-sqlite3';
 import { LogBuffer } from './log-buffer.js';
@@ -22,18 +22,26 @@ import { CONTROL_TYPES, BUTTON_COUNTER_MAX, type PanelHttpEntry, type WidgetType
 const VALID_LEVELS = new Set<string>(['debug', 'info', 'warn', 'error']);
 const BODY_LIMIT = '64kb';
 const VIEWER_PORT = 3333;
-const BIND_HOST = '0.0.0.0';
+const BIND_HOST = '127.0.0.1';
 
-// Blob assembly: external programs (e.g. an ESP32) stream a binary file to the
-// hub as a sequence of base64 chunks under a name, then signal EOB to flush it
-// to disk. Useful for pulling audio captures, screenshots, dumps off a device
-// that has no other file transport. Chunks accumulate in RAM (per name); only
-// on EOB is the whole thing decoded once and written binary. A name WITHOUT a
-// path goes to BLOB_DEFAULT_DIR; an absolute/relative path is used as given.
+// Blob assembly: external programs stream a binary file to the hub as a
+// sequence of base64 chunks under a name, then signal EOB to flush it to disk.
+// Chunks accumulate in RAM (per name); only on EOB is the whole thing decoded
+// once and written binary. The server has no authentication, so the name is a
+// bare file name and the file always lands directly under BLOB_DEFAULT_DIR.
 const BLOB_DEFAULT_DIR = 'C:\\temp\\loghub';
 const BLOB_MAX_BYTES = 64 * 1024 * 1024;   // 64 MB cap per blob (safety)
+// Separators, "..", and ":" (drive prefix, NTFS alternate data stream).
+const BLOB_NAME_FORBIDDEN = /[\\/:\0]|\.\./;
 interface BlobInProgress { chunks: Buffer[]; bytes: number; }
 const blobs = new Map<string, BlobInProgress>();
+
+function resolveBlobPath(name: string): string | null {
+    if (BLOB_NAME_FORBIDDEN.test(name)) return null;
+    const root = resolve(BLOB_DEFAULT_DIR);
+    const outPath = resolve(root, name);
+    return dirname(outPath) === root ? outPath : null;
+}
 
 let logServer: Server | null = null;
 let logBuffer: LogBuffer | null = null;
@@ -209,6 +217,11 @@ export function initLogHub(config: LogConfig): Promise<string> {
             return;
         }
         const name = body.name.trim();
+        const outPath = resolveBlobPath(name);
+        if (!outPath) {
+            res.status(400).json({ error: 'blob "name" must be a plain file name (no path separator, "..", or drive prefix)' });
+            return;
+        }
 
         if (body.reset) blobs.delete(name);
 
@@ -242,11 +255,6 @@ export function initLogHub(config: LogConfig): Promise<string> {
             const full = Buffer.concat(bip.chunks, bip.bytes);
             blobs.delete(name);
 
-            // No path → default dir; otherwise honour the given (abs or rel) path.
-            const hasPath = name.includes('/') || name.includes('\\');
-            const outPath = hasPath
-                ? (isAbsolute(name) ? name : join(process.cwd(), name))
-                : join(BLOB_DEFAULT_DIR, name);
             try {
                 const dir = dirname(outPath);
                 if (!existsSync(dir)) mkdirSync(dir, { recursive: true });

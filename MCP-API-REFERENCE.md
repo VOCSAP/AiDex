@@ -1099,7 +1099,7 @@ Universal log receiver — any program (C#, Python, Node, etc.) can send logs vi
 | `/logs` | POST | `[{ level, source, message, data? }, ...]` | Send batch |
 | `/health` | GET | - | Status check |
 
-Body limit: 64KB. CORS enabled. Levels: `debug`, `info`, `warn`, `error`.
+Body limit: 64KB. CORS enabled. Levels: `debug`, `info`, `warn`, `error`. The server has no authentication and listens on `127.0.0.1` only: it is reachable from the local machine, not from the network.
 
 **Examples:**
 ```json
