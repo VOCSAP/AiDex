@@ -4,12 +4,14 @@
  */
 
 import { runInBackgroundScope } from '../commands/background-tasks.js';
-import { setBusyTimeout } from '../db/busy-timeout.js';
+import { runWithBusyTimeout } from '../db/busy-timeout.js';
 import { handleToolCall, type ToolCallOptions } from '../server/tools.js';
+import type { Lane } from './routes.js';
 
 export type ToolResult = Awaited<ReturnType<typeof handleToolCall>>;
 
 export interface RoutedCall {
+    lane: Lane;
     name: string;
     args: Record<string, unknown>;
     options: ToolCallOptions;
@@ -28,22 +30,15 @@ export interface Executor {
     close(): Promise<void>;
 }
 
-/**
- * Runs calls on the thread that calls it. The SQLite wait is state of the
- * isolate, so it is exact only while one call runs at a time.
- */
+/** Runs calls on the thread that calls it, several at a time, each with its own SQLite wait. */
 export class InThreadExecutor implements Executor {
     constructor(private readonly handler: typeof handleToolCall = handleToolCall) {}
 
     async run(call: RoutedCall): Promise<Execution> {
-        setBusyTimeout(call.busyMs);
-        try {
-            const scoped = runInBackgroundScope(() => this.handler(call.name, call.args, call.options));
-            const result = await scoped.result;
-            return { result, background: scoped.settled() };
-        } finally {
-            setBusyTimeout(null);
-        }
+        const scoped = runWithBusyTimeout(call.busyMs, () =>
+            runInBackgroundScope(() => this.handler(call.name, call.args, call.options)));
+        const result = await scoped.result;
+        return { result, background: scoped.settled() };
     }
 
     async close(): Promise<void> {}

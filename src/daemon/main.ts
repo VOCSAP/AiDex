@@ -55,12 +55,21 @@ export async function runDaemon(): Promise<void> {
     const { stopViewer } = await import('../viewer/server.js');
 
     const { InThreadExecutor } = await import('./executor.js');
+    const { EphemeralExecutor, LaneExecutor, Pool, parseWorkerCeiling } = await import('./pool.js');
     const { Router } = await import('./router.js');
     const { declaredTools } = await import('../server/tools.js');
 
     const models = new ModelManager();
     setEmbedderFactory(remoteEmbedderFactory((model) => (texts) => models.embed(model, texts)));
-    const executor = new InThreadExecutor();
+
+    const ceiling = parseWorkerCeiling(process.env.AIDEX_DAEMON_WORKERS);
+    if (ceiling.warning) console.error(`aidex daemon: ${ceiling.warning}`);
+    const connectModels = () => models.connect();
+    const pool = new Pool({ max: ceiling.max, connectModels });
+    const longCalls = new EphemeralExecutor({ connectModels });
+    const inThread = new InThreadExecutor();
+    await pool.start();
+    const executor = new LaneExecutor({ read: pool, write: pool, long: longCalls, search: inThread, host: inThread });
     const router = new Router(executor, { tools: declaredTools() });
 
     process.on('unhandledRejection', (reason) => {
@@ -85,6 +94,11 @@ export async function runDaemon(): Promise<void> {
         statePath: stateFilePath(codeRoot),
         startedAtMs: Math.round(Date.now() - process.uptime() * 1000),
         router,
+        extraStatus: async () => ({
+            pool: { ...pool.stats(), alive_threads: await pool.pingAll().catch(() => null) },
+            long_workers: { live: longCalls.liveCount, created: longCalls.created },
+            models: models.stats(),
+        }),
         onStopRequested: () => void stop(),
     });
     process.on('SIGTERM', () => void stop());

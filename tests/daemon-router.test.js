@@ -133,6 +133,39 @@ describe('arguments relative to the cwd', () => {
         expect(routes.undeclaredPathProperties([fresh])).toEqual(['brand_new.root_dir', 'brand_new.note']);
     });
 
+    test('a property whose schema form the guard cannot read is reported, never skipped', () => {
+        const odd = tool('brand_new', {
+            nullable: { type: ['string', 'null'] },
+            either: { anyOf: [{ type: 'string' }, { type: 'number' }] },
+            nested: { type: 'object', properties: { root: { type: 'string' } } },
+            listed: { type: 'array', items: { type: 'object', properties: { dir: { type: 'string' } } } },
+            plain: { type: 'number' },
+            names: { type: 'array', items: { type: 'string' } },
+        });
+        expect(routes.undeclaredPathProperties([odd])).toEqual([
+            'brand_new.nullable (schema form not understood)',
+            'brand_new.either (schema form not understood)',
+            'brand_new.nested (schema form not understood)',
+            'brand_new.listed (schema form not understood)',
+        ]);
+    });
+
+    test('a path relative to the current directory of a drive is refused, a rooted drive path is not', () => {
+        for (const value of ['C:', 'C:src', 'd:proj\\x']) {
+            expect(() => routes.absolutize({ path: value }, ['path'], CWD)).toThrow(/relative to the current directory of a drive/);
+        }
+        for (const value of ['C:\\proj', 'C:/proj']) {
+            expect(routes.absolutize({ path: value }, ['path'], CWD)).toEqual({ path: value });
+        }
+    });
+
+    test('the router refuses a drive-relative path without starting the call', async () => {
+        const { exec, router, call } = setup();
+        await expect(call('update', { path: 'C:proj' })).rejects.toThrow(/current directory of a drive/);
+        expect(exec.started).toHaveLength(0);
+        expect(router.stats().write).toEqual({ running: 0, queued: 0 });
+    });
+
     test('every named extra is still a property of its tool, and every exemption names a real one', () => {
         const byName = new Map(declaredTools().map((t) => [t.name.replace(/^aidex_/, ''), t.inputSchema.properties ?? {}]));
         for (const [name, props] of Object.entries(routes.EXTRA_CWD_RELATIVE)) {
@@ -550,6 +583,68 @@ describe('cancellation before a call starts', () => {
         expect(exec.started).toHaveLength(2);
     });
 
+    test('two calls cancelled in the same tick never start, even when the first one cancelled hands its place to the second', async () => {
+        const { exec, router, call } = setup();
+        const headController = new AbortController();
+        const behindController = new AbortController();
+        void call('scan', { path: Q });
+        const head = call('global_init', { path: Q }, { signal: headController.signal });
+        const behind = call('init', { path: P }, { signal: behindController.signal });
+        await tick();
+        headController.abort();
+        behindController.abort();
+        await expect(head).rejects.toBeInstanceOf(CallCancelled);
+        await expect(behind).rejects.toBeInstanceOf(CallCancelled);
+        await tick();
+        expect(startedNames(exec)).toEqual(['aidex_scan']);
+        expect(router.stats().long).toEqual({ running: 1, queued: 0 });
+        expect(router.stats().projectsHeld).toBe(0);
+    });
+
+    test('a call is never handed to the executor once its signal is aborted, wherever the abort falls while it waits', async () => {
+        const startedAborted = [];
+        for (let hops = 0; hops <= 16; hops += 1) {
+            const { exec, router, call } = setup();
+            const controller = new AbortController();
+            const run = exec.run.bind(exec);
+            exec.run = (c) => {
+                if (c.name === 'aidex_init') startedAborted.push(controller.signal.aborted ? hops : null);
+                return run(c);
+            };
+            void call('update', { path: P });
+            const init = call('init', { path: P }, { signal: controller.signal });
+            init.catch(() => undefined);
+            await tick();
+            let endBackground;
+            exec.open[0].finish(new Promise((done) => { endBackground = done; }));
+            await tick();
+            endBackground();
+            for (let i = 0; i < hops; i += 1) await Promise.resolve();
+            controller.abort();
+            await tick();
+            exec.finishAll();
+            await tick();
+            expect(router.stats().projectsHeld).toBe(0);
+        }
+        expect(startedAborted.filter((h) => h !== null)).toEqual([]);
+    });
+
+    test('an init cancelled while waiting for its project gives back its long place', async () => {
+        const { exec, router, call } = setup();
+        const controller = new AbortController();
+        void call('update', { path: P });
+        const init = call('init', { path: P }, { signal: controller.signal });
+        await tick();
+        expect(router.stats().long).toEqual({ running: 0, queued: 1 });
+        controller.abort();
+        await expect(init).rejects.toBeInstanceOf(CallCancelled);
+        expect(router.stats().long).toEqual({ running: 0, queued: 0 });
+        void call('scan', { path: Q });
+        void call('scan', { path: Q });
+        await tick();
+        expect(startedNames(exec)).toEqual(['aidex_scan', 'aidex_scan', 'aidex_update']);
+    });
+
     test('a call cancelled once running is left to finish', async () => {
         const { exec, call } = setup();
         const controller = new AbortController();
@@ -642,6 +737,52 @@ describe('background scope', () => {
     });
 });
 
+const SESSION_CLOSE_PROBE = `
+const B = process.env.AIDEX_BUILD_URL;
+const { Session } = await import(B + 'daemon/session.js');
+const { Router } = await import(B + 'daemon/router.js');
+const { FrameType } = await import(B + 'daemon/protocol.js');
+
+const started = [];
+const open = [];
+const executor = {
+    run(call) {
+        started.push(call.args.marker);
+        return new Promise((done) => open.push(() => done({ result: { content: [{ type: 'text', text: 'ok' }] }, background: Promise.resolve() })));
+    },
+    async close() {},
+};
+const tool = (name) => ({ name, inputSchema: { type: 'object', properties: { path: { type: 'string' } } } });
+const router = new Router(executor, { tools: [tool('aidex_update')], log: () => {} });
+const hello = { proto: 1, code_root: 'x', cwd: process.env.PROBE_WORK, tools_disable: '' };
+const session = new Session('s1', hello, () => {}, router);
+await session.open();
+const frame = (body) => ({ type: FrameType.MCP, payload: Buffer.from(JSON.stringify({ jsonrpc: '2.0', ...body })) });
+const tick = () => new Promise((r) => setTimeout(r, 30));
+session.handleFrame(frame({ id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 't', version: '0' } } }));
+await tick();
+session.handleFrame(frame({ method: 'notifications/initialized' }));
+for (const [id, marker] of [[2, 'running'], [3, 'queued']]) {
+    session.handleFrame(frame({ id, method: 'tools/call', params: { name: 'aidex_update', arguments: { path: 'proj', marker } } }));
+}
+await tick();
+const before = [...started];
+await session.close();
+for (const finish of open.splice(0)) finish();
+await tick();
+console.log('PROBE_RESULT ' + JSON.stringify({ before, after: started, write: router.stats().write, held: router.stats().projectsHeld }));
+`;
+
+describe('a session that closes', () => {
+    test('its calls still waiting for a lane never start, and they leave nothing held', () => {
+        const r = runProbe(SESSION_CLOSE_PROBE);
+        expect(r.before).toEqual(['running']);
+        expect(r.after).toEqual(['running']);
+        expect(r.write).toEqual({ running: 0, queued: 0 });
+        expect(r.held).toBe(0);
+    });
+});
+
 const EXECUTOR_PROBE = `
 const B = process.env.AIDEX_BUILD_URL;
 const { InThreadExecutor } = await import(B + 'daemon/executor.js');
@@ -654,6 +795,10 @@ const executor = new InThreadExecutor(async (name, args, options) => {
     seen.push({ name, args, options, busy: currentBusyTimeout() });
     if (name === 'aidex_background') trackBackground(new Promise((done) => { ended = done; }));
     if (name === 'aidex_throws') throw new Error('handler down');
+    if (name === 'aidex_slow') {
+        await new Promise((r) => setTimeout(r, args.ms));
+        seen.push({ name: 'after-wait', args, busy: currentBusyTimeout() });
+    }
     return { content: [{ type: 'text', text: 'ok' }] };
 });
 
@@ -671,9 +816,15 @@ await new Promise((r) => setTimeout(r, 30));
 let thrown = null;
 try { await executor.run({ name: 'aidex_throws', args: {}, options: {}, busyMs: 1000 }); } catch (e) { thrown = e.message; }
 
+const slowA = executor.run({ name: 'aidex_slow', args: { tag: 'a', ms: 80 }, options: {}, busyMs: 250 });
+await new Promise((r) => setTimeout(r, 10));
+const slowB = executor.run({ name: 'aidex_slow', args: { tag: 'b', ms: 10 }, options: {}, busyMs: 1000 });
+await Promise.all([slowA, slowB]);
+const interleaved = Object.fromEntries(seen.filter((s) => s.name === 'after-wait').map((s) => [s.args.tag, s.busy]));
+
 console.log('PROBE_RESULT ' + JSON.stringify({
     afterDefault, afterTimed, afterThrow: currentBusyTimeout(), thrown,
-    seen, text: timed.result.content[0].text, settledBefore, settledAfter: settled,
+    seen, text: timed.result.content[0].text, settledBefore, settledAfter: settled, interleaved,
 }));
 `;
 
@@ -688,6 +839,10 @@ describe('in-thread executor', () => {
         expect(r.thrown).toBe('handler down');
         expect(r.afterThrow).toBe(r.afterDefault);
         expect(r.text).toBe('ok');
+    });
+
+    test('two calls running together keep their own SQLite wait across their awaits', () => {
+        expect(result().interleaved).toEqual({ a: 250, b: 1000 });
     });
 
     test('background work of a call is reported apart from its result', () => {

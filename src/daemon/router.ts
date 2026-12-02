@@ -38,6 +38,10 @@ class Gate {
 
     acquire(weight: number, signal?: AbortSignal): Promise<() => void> {
         return new Promise((resolve, reject) => {
+            if (signal?.aborted) {
+                reject(new CallCancelled());
+                return;
+            }
             const release = () => {
                 this.active -= weight;
                 this.drain();
@@ -151,9 +155,14 @@ export class Router {
             } else if (lane === 'host') {
                 releases.push(await this.hostGate.acquire(1, context.signal));
             }
+            if (context.signal?.aborted) throw new CallCancelled();
             const takesProject = lane === 'write' || (lane === 'long' && !route.noProjectLane);
             let releaseProject: (() => void) | undefined;
             if (takesProject) releaseProject = await this.acquireProject(key, context.signal);
+            if (context.signal?.aborted) {
+                releaseProject?.();
+                throw new CallCancelled();
+            }
 
             this.counts[lane].queued -= 1;
             this.counts[lane].running += 1;
@@ -163,6 +172,7 @@ export class Router {
             let execution: Execution;
             try {
                 execution = await this.executor.run({
+                    lane,
                     name,
                     args,
                     options: skipStaleReindex ? { skipStaleReindex: true } : {},
@@ -196,16 +206,11 @@ export class Router {
             this.projects.set(key, gate);
         }
         const held = gate;
-        try {
-            const release = await held.acquire(1, signal);
-            return () => {
-                release();
-                if (!held.busy && this.projects.get(key) === held) this.projects.delete(key);
-            };
-        } catch (err) {
+        const release = await held.acquire(1, signal);
+        return () => {
+            release();
             if (!held.busy && this.projects.get(key) === held) this.projects.delete(key);
-            throw err;
-        }
+        };
     }
 
     private holdForBackground(name: string, background: Promise<void>, release: () => void): void {

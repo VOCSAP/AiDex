@@ -18,6 +18,8 @@ export interface ModelManagerOptions {
     maxModelWorkers?: number;
     /** Longest wait for an evicted worker to finish terminating before its replacement is created. */
     evictionWaitMs?: number;
+    /** An embedding request without an answer after this long fails and its worker is terminated. */
+    requestTimeoutMs?: number;
     workerUrl?: URL;
 }
 
@@ -27,6 +29,7 @@ export const MODEL_WORKER_DEFAULTS = {
     inflatedIdleSec: 60,
     maxModelWorkers: 3,
     evictionWaitMs: 2000,
+    requestTimeoutMs: 120_000,
 } as const;
 
 const SHUT_DOWN = 'the model workers are shut down';
@@ -47,6 +50,7 @@ function checkRequest(raw: unknown): CheckedRequest {
 interface Pending {
     resolve: (vectors: Float32Array[]) => void;
     reject: (error: Error) => void;
+    timer: NodeJS.Timeout;
 }
 
 interface Entry {
@@ -64,6 +68,7 @@ export interface ModelManagerStats {
     workers: Array<{ model: string; pending: number; inflated: boolean }>;
     created: number;
     evicted: number;
+    timeouts: number;
 }
 
 export class ModelManager {
@@ -74,6 +79,7 @@ export class ModelManager {
     private closed = false;
     private created = 0;
     private evicted = 0;
+    private timeouts = 0;
 
     constructor(options: ModelManagerOptions = {}) {
         this.options = {
@@ -90,7 +96,9 @@ export class ModelManager {
         if (texts.length > this.options.batchTextsThreshold) entry.inflated = true;
         return new Promise((resolve, reject) => {
             entry.nextId += 1;
-            entry.pending.set(entry.nextId, { resolve, reject });
+            const timer = setTimeout(() => this.onRequestTimeout(entry), this.options.requestTimeoutMs);
+            timer.unref();
+            entry.pending.set(entry.nextId, { resolve, reject, timer });
             entry.worker.postMessage({ id: entry.nextId, texts });
         });
     }
@@ -124,6 +132,7 @@ export class ModelManager {
             workers: [...this.entries.values()].map((e) => ({ model: e.model.id, pending: e.pending.size, inflated: e.inflated })),
             created: this.created,
             evicted: this.evicted,
+            timeouts: this.timeouts,
         };
     }
 
@@ -186,6 +195,7 @@ export class ModelManager {
     private onReply(entry: Entry, reply: EmbedReply): void {
         const call = entry.pending.get(reply.id);
         if (!call) return;
+        clearTimeout(call.timer);
         entry.pending.delete(reply.id);
         entry.lastUsed = Date.now();
         if ('error' in reply) call.reject(new Error(reply.error));
@@ -198,9 +208,16 @@ export class ModelManager {
         if (this.entries.get(entry.model.id) === entry) this.entries.delete(entry.model.id);
         const cause = entry.lastError ? `: ${entry.lastError.message}` : '';
         for (const call of entry.pending.values()) {
+            clearTimeout(call.timer);
             call.reject(new Error(`the ${entry.model.id} model worker exited with code ${code}${cause}`));
         }
         entry.pending.clear();
+    }
+
+    private onRequestTimeout(entry: Entry): void {
+        this.timeouts += 1;
+        entry.lastError = new Error(`an embedding request did not answer within ${this.options.requestTimeoutMs} ms`);
+        void this.terminate(entry);
     }
 
     private arm(entry: Entry): void {

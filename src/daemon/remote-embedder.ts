@@ -37,33 +37,47 @@ export function remoteEmbedderFactory(sendFor: (model: EmbeddingModel) => EmbedS
     return async (model) => new RemoteEmbedder(model, sendFor(model));
 }
 
-/** The send function of an isolate that reaches the manager through `port`. */
-export function portEmbedSend(port: MessagePort, modelId: string): EmbedSend {
-    const waiting = new Map<number, { resolve: (v: Float32Array[]) => void; reject: (e: Error) => void }>();
-    let next = 0;
-    let closed = false;
+interface PortState {
+    waiting: Map<number, { resolve: (v: Float32Array[]) => void; reject: (e: Error) => void }>;
+    next: number;
+    closed: boolean;
+}
 
+const portStates = new WeakMap<MessagePort, PortState>();
+
+/** Request ids and waiting calls are shared by every model that uses the port, so a reply reaches the call that asked. */
+function stateOf(port: MessagePort): PortState {
+    let state = portStates.get(port);
+    if (state) return state;
+    const own: PortState = { waiting: new Map(), next: 0, closed: false };
+    portStates.set(port, own);
+    state = own;
     port.on('message', (reply: EmbedReply) => {
-        const call = waiting.get(reply.id);
+        const call = own.waiting.get(reply.id);
         if (!call) return;
-        waiting.delete(reply.id);
+        own.waiting.delete(reply.id);
         if ('error' in reply) call.reject(new Error(reply.error));
         else call.resolve(reply.vectors);
     });
     port.on('close', () => {
-        closed = true;
-        for (const call of waiting.values()) call.reject(new Error(PORT_CLOSED));
-        waiting.clear();
+        own.closed = true;
+        for (const call of own.waiting.values()) call.reject(new Error(PORT_CLOSED));
+        own.waiting.clear();
     });
+    return own;
+}
 
+/** The send function of an isolate that reaches the manager through `port`. */
+export function portEmbedSend(port: MessagePort, modelId: string): EmbedSend {
+    const state = stateOf(port);
     return (texts) => new Promise((resolve, reject) => {
-        if (closed) {
+        if (state.closed) {
             reject(new Error(PORT_CLOSED));
             return;
         }
-        next += 1;
-        waiting.set(next, { resolve, reject });
-        const request: EmbedRequest = { id: next, model: modelId, texts };
+        state.next += 1;
+        state.waiting.set(state.next, { resolve, reject });
+        const request: EmbedRequest = { id: state.next, model: modelId, texts };
         port.postMessage(request);
     });
 }

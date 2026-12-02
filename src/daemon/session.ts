@@ -150,6 +150,8 @@ export class RelayTransport implements Transport {
 export class Session {
     readonly transport: RelayTransport;
     private readonly server: Server;
+    /** Cancels the calls of this session still waiting for a lane once the connection is gone. */
+    private readonly closing = new AbortController();
 
     constructor(
         readonly id: string,
@@ -161,7 +163,8 @@ export class Session {
         this.transport = new RelayTransport((json) => this.send(FrameType.MCP, json), maxInFlight);
         this.server = buildMcpServer({
             toolsDisable: hello.tools_disable,
-            callTool: (name, args, signal) => router.call(name, args, { cwd: hello.cwd, signal }),
+            callTool: (name, args, signal) =>
+                router.call(name, args, { cwd: hello.cwd, signal: AbortSignal.any([signal, this.closing.signal]) }),
         });
     }
 
@@ -187,6 +190,7 @@ export class Session {
     }
 
     async close(): Promise<void> {
+        this.closing.abort();
         await this.server.close();
     }
 }

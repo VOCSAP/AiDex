@@ -132,6 +132,12 @@ if (workerData.mode === 'junk') {
     new Promise((resolve) => setTimeout(() => resolve('hung'), 1500)),
   ]);
   parentPort.postMessage({ outcome });
+} else if (workerData.mode === 'two-models') {
+  setEmbedderFactory(remoteEmbedderFactory((model) => portEmbedSend(workerData.port, model.id)));
+  const jina = await getEmbedder(getModel('jina-code'));
+  const bge = await getEmbedder(getModel('bge-small'));
+  const [a, b] = await Promise.all([jina.embed(['alpha']), bge.embed(['beta'])]);
+  parentPort.postMessage({ jinaDim: a[0].length, bgeDim: b[0].length });
 } else if (workerData.mode === 'raw') {
   try {
     await portEmbedSend(workerData.port, 'no-such-model')(['x']);
@@ -207,6 +213,47 @@ describe('one model, many isolates', () => {
         `);
         expect(r.rejected).toBe(true);
         expect(r.message).toMatch(/Unknown embedding model/);
+    }, 120000);
+});
+
+describe('a request that does not answer', () => {
+    test('fails after its bound, the stuck worker is ended, and the next request loads the model again', () => {
+        const r = probe(`
+            const manager = new ModelManager({ requestTimeoutMs: 300 });
+            const started = Date.now();
+            const stuck = await settle(manager.embed(jina, ['SLOW']));
+            const waited = Date.now() - started;
+            const next = await settle(manager.embed(jina, ['fast']));
+            await finish(manager, { stuck, waited, nextOk: next.ok, loads: count('load'), timeouts: manager.stats().timeouts });
+        `);
+        expect(r.stuck.ok).toBe(false);
+        expect(r.stuck.error).toMatch(/did not answer within 300 ms/);
+        expect(r.waited).toBeLessThan(1200);
+        expect(r.nextOk).toBe(true);
+        expect(r.loads).toBe(2);
+        expect(r.timeouts).toBe(1);
+    }, 120000);
+
+    test('an answer in time clears its timer', () => {
+        const r = probe(`
+            const manager = new ModelManager({ requestTimeoutMs: 400 });
+            await manager.embed(jina, ['fast']);
+            await sleep(700);
+            await finish(manager, { workers: manager.stats().workers.length, timeouts: manager.stats().timeouts });
+        `);
+        expect(r).toEqual({ workers: 1, timeouts: 0 });
+    }, 120000);
+});
+
+describe('two models through one port', () => {
+    test('each request gets the vectors of its own model, even when both are in flight', () => {
+        const r = probe(`
+            ${ISOLATES}
+            const manager = new ModelManager();
+            const [answer] = await runIsolates(manager, 'two-models', 1);
+            await finish(manager, answer);
+        `, { STUB_EMBED_MS: '150' });
+        expect(r).toEqual({ jinaDim: 768, bgeDim: 384 });
     }, 120000);
 });
 

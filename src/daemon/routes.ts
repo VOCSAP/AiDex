@@ -102,14 +102,25 @@ export const NOT_CWD_RELATIVE: Readonly<Record<string, string>> = {
     'global_refresh.project': 'a project name or an absolute path',
     'search.scope': 'an enum',
     'search.project_filter': 'globs over absolute project paths',
+    'log.value': 'a dashboard control value, number or string',
 };
 
 function shortName(tool: Tool): string {
     return tool.name.startsWith(TOOL_PREFIX) ? tool.name.slice(TOOL_PREFIX.length) : tool.name;
 }
 
-function properties(tool: Tool): Record<string, { type?: unknown; items?: { type?: unknown }; description?: string }> {
-    return (tool.inputSchema.properties ?? {}) as ReturnType<typeof properties>;
+interface PropertySchema {
+    type?: unknown;
+    items?: PropertySchema;
+    properties?: unknown;
+    anyOf?: unknown;
+    oneOf?: unknown;
+    allOf?: unknown;
+    description?: string;
+}
+
+function properties(tool: Tool): Record<string, PropertySchema> {
+    return (tool.inputSchema.properties ?? {}) as Record<string, PropertySchema>;
 }
 
 /** Tool name (with prefix) to the arguments the router makes absolute, taken from the declared schemas. */
@@ -126,13 +137,24 @@ export function cwdRelativeArgs(tools: readonly Tool[]): Map<string, string[]> {
 const PATH_LIKE_NAME = /path|dir|file|folder|target|root|cwd|dependency/i;
 const PATH_LIKE_TEXT = /\b(paths?|director(y|ies)|folders?)\b/i;
 
-function holdsStrings(schema: { type?: unknown; items?: { type?: unknown } }): boolean {
-    return schema.type === 'string' || (schema.type === 'array' && schema.items?.type === 'string');
+const SCALARS = new Set(['number', 'integer', 'boolean']);
+
+/** `strings` for a string or a flat array of strings, `other` for a scalar, `null` for a form the guard cannot read. */
+function shape(schema: PropertySchema): 'strings' | 'other' | null {
+    if (schema.anyOf !== undefined || schema.oneOf !== undefined || schema.allOf !== undefined) return null;
+    if (schema.type === 'string') return 'strings';
+    if (typeof schema.type === 'string' && SCALARS.has(schema.type)) return 'other';
+    if (schema.type === 'array' && schema.items) {
+        const item = shape(schema.items);
+        return item === 'strings' || item === 'other' ? item : null;
+    }
+    return null;
 }
 
 /**
  * `tool.property` of every string property that looks like a path and is
- * neither made absolute nor listed in NOT_CWD_RELATIVE.
+ * neither made absolute nor listed in NOT_CWD_RELATIVE, and of every property
+ * whose schema form the guard cannot read (union types, objects, combinators).
  */
 export function undeclaredPathProperties(
     tools: readonly Tool[],
@@ -142,22 +164,37 @@ export function undeclaredPathProperties(
     const found: string[] = [];
     for (const tool of tools) {
         for (const [name, schema] of Object.entries(properties(tool))) {
-            if (!holdsStrings(schema)) continue;
+            const key = `${shortName(tool)}.${name}`;
+            if (Object.hasOwn(exempt, key) || routed.get(tool.name)?.includes(name)) continue;
+            const form = shape(schema);
+            if (form === null) {
+                found.push(`${key} (schema form not understood)`);
+                continue;
+            }
+            if (form !== 'strings') continue;
             if (!PATH_LIKE_NAME.test(name) && !PATH_LIKE_TEXT.test(schema.description ?? '')) continue;
-            if (routed.get(tool.name)?.includes(name)) continue;
-            if (Object.hasOwn(exempt, `${shortName(tool)}.${name}`)) continue;
-            found.push(`${shortName(tool)}.${name}`);
+            found.push(key);
         }
     }
     return found;
 }
 
-/** A copy of `args` where each named argument holding a relative path is resolved against `cwd`. */
+const DRIVE_RELATIVE = /^[A-Za-z]:(?![\\/])/;
+
+/**
+ * A copy of `args` where each named argument holding a relative path is
+ * resolved against `cwd`. Throws on a drive-relative path (`C:` or `C:src`):
+ * it names the current directory of that drive in the daemon, not in the session.
+ */
 export function absolutize(args: Record<string, unknown>, names: readonly string[], cwd: string): Record<string, unknown> {
     let out = args;
     for (const name of names) {
         const value = args[name];
-        if (typeof value !== 'string' || value === '' || isAbsolute(value)) continue;
+        if (typeof value !== 'string' || value === '') continue;
+        if (DRIVE_RELATIVE.test(value)) {
+            throw new Error(`${name} "${value}" is relative to the current directory of a drive; give an absolute path or one relative to the session directory`);
+        }
+        if (isAbsolute(value)) continue;
         if (out === args) out = { ...args };
         out[name] = resolve(cwd, value);
     }

@@ -26,6 +26,7 @@ const INVENTORY = {
     'commands/background-tasks.ts:pending': 'registry read by the host before it recycles a worker',
     'commands/global/global-query.ts:cacheEnabled': SET_AT_WORKER_BOOT,
     'commands/global/global-query.ts:queryCache': 'per isolate; switched off in a shared process, where one isolate cannot invalidate another',
+    'daemon/remote-embedder.ts:portStates': 'per isolate; one entry per embedding port, keyed weakly by the port',
     'db/busy-timeout.ts:busyTimeoutMs': SET_AT_WORKER_BOOT,
     'embeddings/embedder.ts:embedderFactory': SET_AT_WORKER_BOOT,
     'embeddings/embedder.ts:embedders': 'per isolate; a shared process swaps createEmbedder for a remote embedder',

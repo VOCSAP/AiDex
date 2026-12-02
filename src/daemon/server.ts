@@ -46,6 +46,8 @@ export interface DaemonServerOptions {
     statePath: string;
     startedAtMs: number;
     router: Router;
+    /** Fields added to the status reply, for what the server does not own (workers). */
+    extraStatus?: () => Record<string, unknown> | Promise<Record<string, unknown>>;
     limits?: Partial<DaemonLimits>;
     /** Called after a CONTROL stop request has been answered. */
     onStopRequested?: () => void;
@@ -263,12 +265,20 @@ export async function startDaemonServer(options: DaemonServerOptions): Promise<D
             }
             this.stage = 'control';
             clearTimeout(this.timer);
-            const reply = op === 'status'
-                ? { ok: true, ...status() }
-                : { ok: true, stopping: true };
-            this.write(encodeJson(FrameType.CONTROL, reply));
-            this.socket.end();
-            if (op === 'stop') options.onStopRequested?.();
+            const answer = (reply: Record<string, unknown>) => {
+                if (this.stage === 'closed') return;
+                this.write(encodeJson(FrameType.CONTROL, reply));
+                this.socket.end();
+            };
+            if (op === 'status') {
+                void status().then(
+                    (body) => answer({ ok: true, ...body }),
+                    (err: Error) => answer({ ok: false, error: err.message }),
+                );
+                return;
+            }
+            answer({ ok: true, stopping: true });
+            options.onStopRequested?.();
         }
 
         private leavePreAuth(): void {
@@ -303,7 +313,7 @@ export async function startDaemonServer(options: DaemonServerOptions): Promise<D
         }
     }
 
-    function status() {
+    async function status(): Promise<Record<string, unknown>> {
         return {
             pid: state.pid,
             instance: state.instance,
@@ -315,6 +325,7 @@ export async function startDaemonServer(options: DaemonServerOptions): Promise<D
             sessions: sessions.size,
             in_flight: [...sessions.values()].reduce((n, s) => n + s.inFlight, 0),
             lanes: options.router.stats(),
+            ...(await options.extraStatus?.()),
         };
     }
 
