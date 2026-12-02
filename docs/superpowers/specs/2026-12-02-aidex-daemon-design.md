@@ -289,7 +289,7 @@ Une seule table, totale, vérifiée par un test contre `declaredTools()`. Elle p
 | `search` | worker de recherche, 8 en vol au plus | `search` |
 | `host` | worker hôte unique | `viewer`, `settings`, `log` |
 
-Le classement de `tasks`, `scan`, `status`, `session` et `global_guideline` est SUPPOSÉ d'après leur nom ; la carte `749334ac` relit chaque handler.
+Classement relu dans les handlers (DÉDUIT, sous-lot 4a, `src/daemon/routes.ts:31-69`) : `tasks` est une écriture bien qu'il liste, parce qu'il ouvre la base en écriture et passe par `ensureTaskTables`, qui exécute du DDL (`src/commands/task.ts:388-390`, `:129-145`) ; `status` est une lecture, base ouverte en lecture seule (`src/server/tools.ts:1562`). Le classement de `session` et `global_guideline` reste SUPPOSÉ d'après leur nom ; celui de `scan` est tranché ci-dessous.
 
 **DÉCISION : `scan` va en voie `long`, dans un worker éphémère, sans mécanisme nouveau.** Mesure du lot 4 (RAPPORTÉ) : `scan` est synchrone (parcours récursif), 5 à 50 ms sur un projet mais 15 à 71 s sur un dossier personnel entier, et rien dans l'appel ne distingue les deux cas ; 2 des 23 appels réels relevés dans les transcripts sont du second type. Il ne peut donc pas rester dans le pool court.
 
@@ -300,7 +300,20 @@ Le classement de `tasks`, `scan`, `status`, `session` et `global_guideline` est 
 
 Force décisive : le volume. `scan` est retiré de `tools/list` par défaut et compte 23 appels sur toute la trace ; 0,3 s de plus par appel ne se voit pas à l'échelle d'un tour d'agent, et un mécanisme de plus se paie à chaque lecture du code. Réouverture : une trace où `scan` est appelé en rafale.
 
-**Arguments relatifs au cwd.** Avant de transmettre un appel, le routeur rend absolus, contre le `cwd` du `HELLO`, les arguments de chemin. **La liste est dérivée des schémas déclarés, pas écrite à la main** : tout outil dont le schéma expose `path` (RAPPORTÉ : 26 des 33 outils), plus `target` de `coverage` et `save_path` de `screenshot`. Un outil ajouté par un merge upstream avec un `path` est donc couvert sans que personne y pense. Un chemin de fichier relatif au projet (`file`) n'est pas touché. Les handlers ne reçoivent plus jamais un chemin que `resolve()` compléterait par le cwd du daemon.
+**Arguments relatifs au cwd.** Avant de transmettre un appel, le routeur rend absolus, contre le `cwd` du `HELLO`, les arguments de chemin. **La liste est dérivée des schémas déclarés, pas écrite à la main** : tout outil dont le schéma expose `path` (RAPPORTÉ : 26 des 33 outils), plus quatre arguments nommés autrement (`EXTRA_CWD_RELATIVE`, `src/daemon/routes.ts:79-84`). Un outil ajouté par un merge upstream avec un `path` est donc couvert sans que personne y pense. Un chemin de fichier relatif au projet (`file`) n'est pas touché.
+
+| Argument | Outils | Pourquoi il est rendu absolu |
+|---|---|---|
+| `path` | tout outil qui le déclare | racine du projet, ou dossier à parcourir |
+| `target` | `coverage` | chemin de fichier ou de dossier |
+| `save_path` | `screenshot` | dossier d'écriture |
+| `dependency` | `link`, `unlink` | `link` cherche l'index sous ce chemin (`validateIndex`, `src/commands/link.ts:79`), puis l'enregistre et le compare tel quel en SQL (`WHERE path = ?`, `:99-100`, `:114`) ; `unlink` supprime par la même égalité (`:148-149`). Laissé relatif, l'index serait cherché sous le cwd du daemon, et une entrée enregistrée depuis un cwd ne serait pas retrouvée depuis un autre. |
+
+**Garde.** Un test échoue sur toute propriété de type chaîne, ou liste de chaînes, dont le nom ou la description évoque un chemin et qui n'est ni rendue absolue ni exemptée avec sa raison (`undeclaredPathProperties`, `tests/daemon-router.test.js:127-129`). Les exemptions sont la table `NOT_CWD_RELATIVE` (`src/daemon/routes.ts:90-105`), 14 entrées : chemins relatifs au projet (`file`, `files`, `subpath`), globs (`file_filter`, `project_filter`), noms (`init.name`, `screenshot.filename`), énumérations (`direction`, `scope`), `global_init.exclude` et `global_refresh.project`. Un second test tient chaque entrée des deux tables à une propriété réellement déclarée (`:136-145`).
+
+**Limite connue, acceptée : `global_refresh.project`.** L'argument accepte un nom de projet ou un chemin, donc le routeur ne peut pas le rendre absolu sans casser le cas du nom. Le handler ne le résout pas non plus : il le compare, barres obliques normalisées, au nom puis au chemin enregistré de chaque projet (`src/commands/global/global-refresh.ts:59-64`). Un chemin relatif ne désigne donc aucun projet, et l'appel rafraîchit zéro projet sans erreur. Le serveur direct se comporte de même : ce n'est pas une régression du daemon. Recours : passer le nom du projet ou son chemin absolu.
+
+Hors cette limite, les handlers ne reçoivent plus jamais un chemin que `resolve()` compléterait par le cwd du daemon.
 
 **Clé de projet.** Chemin résolu, mis en minuscules sous Windows, comme `normalizeProjectPath` (`src/viewer/server.ts:57-60`). Résidu : une jonction ou un lien donne deux clés pour une base ; SQLite arbitre.
 
