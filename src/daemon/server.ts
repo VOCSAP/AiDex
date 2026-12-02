@@ -19,6 +19,7 @@ import {
     type ErrorCode,
     type Frame,
 } from './protocol.js';
+import type { Router } from './router.js';
 import { MAX_IN_FLIGHT, Session, parseHello } from './session.js';
 import { removeOwnStateFile, writeStateFile, type DaemonState } from './state-file.js';
 
@@ -44,6 +45,7 @@ export interface DaemonServerOptions {
     buildId: string;
     statePath: string;
     startedAtMs: number;
+    router: Router;
     limits?: Partial<DaemonLimits>;
     /** Called after a CONTROL stop request has been answered. */
     onStopRequested?: () => void;
@@ -233,7 +235,7 @@ export async function startDaemonServer(options: DaemonServerOptions): Promise<D
                 return;
             }
             const id = randomBytes(8).toString('hex');
-            const session = new Session(id, result.hello, (type, payload) => this.sendFrame(type, payload), limits.inFlight);
+            const session = new Session(id, result.hello, (type, payload) => this.sendFrame(type, payload), options.router, limits.inFlight);
             sessions.set(id, session);
             this.session = session;
             this.stage = 'session';
@@ -312,6 +314,7 @@ export async function startDaemonServer(options: DaemonServerOptions): Promise<D
             build_id: state.build_id,
             sessions: sessions.size,
             in_flight: [...sessions.values()].reduce((n, s) => n + s.inFlight, 0),
+            lanes: options.router.stats(),
         };
     }
 

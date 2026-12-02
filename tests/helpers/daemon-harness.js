@@ -77,6 +77,7 @@ export async function startDaemon(home, { env = {}, entry = join(BUILD_DIR, 'ind
         ? Buffer.from(readFileSync(join(home, '.aidex', 'daemon.key'), 'utf-8').trim(), 'hex')
         : writeKey(home);
     const child = spawn(NODE_BIN, [entry, 'daemon', 'run'], {
+        cwd: home,
         env: { ...process.env, HOME: home, USERPROFILE: home, ...env },
         stdio: ['ignore', 'pipe', 'pipe'],
     });

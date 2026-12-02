@@ -54,8 +54,14 @@ export async function runDaemon(): Promise<void> {
     const { freeLogHub } = await import('../loghub/log-server.js');
     const { stopViewer } = await import('../viewer/server.js');
 
+    const { InThreadExecutor } = await import('./executor.js');
+    const { Router } = await import('./router.js');
+    const { declaredTools } = await import('../server/tools.js');
+
     const models = new ModelManager();
     setEmbedderFactory(remoteEmbedderFactory((model) => (texts) => models.embed(model, texts)));
+    const executor = new InThreadExecutor();
+    const router = new Router(executor, { tools: declaredTools() });
 
     process.on('unhandledRejection', (reason) => {
         console.error('aidex daemon: unhandled rejection:', reason);
@@ -66,6 +72,7 @@ export async function runDaemon(): Promise<void> {
         if (stopping) return;
         stopping = true;
         await server.close();
+        await executor.close();
         await models.close();
         freeLogHub();
         stopViewer();
@@ -77,6 +84,7 @@ export async function runDaemon(): Promise<void> {
         buildId: readBuildId(buildDir),
         statePath: stateFilePath(codeRoot),
         startedAtMs: Math.round(Date.now() - process.uptime() * 1000),
+        router,
         onStopRequested: () => void stop(),
     });
     process.on('SIGTERM', () => void stop());

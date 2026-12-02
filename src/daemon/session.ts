@@ -9,6 +9,7 @@ import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import { JSONRPCMessageSchema, type JSONRPCMessage } from '@modelcontextprotocol/sdk/types.js';
 import { buildMcpServer } from '../server/mcp-server.js';
 import { FrameType, MAX_PAYLOAD, type ErrorCode, type Frame } from './protocol.js';
+import type { Router } from './router.js';
 
 export const MAX_IN_FLIGHT = 32;
 const REQUEST_REFUSED = -32000;
@@ -154,10 +155,14 @@ export class Session {
         readonly id: string,
         readonly hello: Hello,
         private readonly send: (type: number, payload?: string) => void,
+        router: Router,
         maxInFlight?: number,
     ) {
         this.transport = new RelayTransport((json) => this.send(FrameType.MCP, json), maxInFlight);
-        this.server = buildMcpServer({ toolsDisable: hello.tools_disable });
+        this.server = buildMcpServer({
+            toolsDisable: hello.tools_disable,
+            callTool: (name, args, signal) => router.call(name, args, { cwd: hello.cwd, signal }),
+        });
     }
 
     get inFlight(): number {
