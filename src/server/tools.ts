@@ -63,12 +63,17 @@ function normalizeToolName(name: string): string {
  *
  * Purely subtractive on tools/list: every case arm of handleToolCall stays
  * reachable, so a client that invokes a filtered tool by name still works.
+ *
+ * `raw` is the value of AIDEX_TOOLS_DISABLE: left out it is read from the
+ * environment, `null` means the variable is not defined.
  */
-export function applyToolFilter(tools: Tool[]): Tool[] {
-    const raw = process.env.AIDEX_TOOLS_DISABLE;
+export function applyToolFilter(
+    tools: Tool[],
+    raw: string | null | undefined = process.env.AIDEX_TOOLS_DISABLE,
+): Tool[] {
     let disabled: string[];
 
-    if (raw === undefined) {
+    if (raw === undefined || raw === null) {
         disabled = [...DEFAULT_DISABLED_TOOLS];
     } else if (raw.trim() === '' || raw.trim().toLowerCase() === 'none') {
         return tools;
@@ -1094,8 +1099,8 @@ export function declaredTools(): Tool[] {
 /**
  * Register all available tools
  */
-export function registerTools(): Tool[] {
-    return applyToolFilter(declaredTools());
+export function registerTools(toolsDisable?: string | null): Tool[] {
+    return applyToolFilter(declaredTools(), toolsDisable);
 }
 
 /**

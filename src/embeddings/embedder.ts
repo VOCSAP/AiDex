@@ -47,7 +47,21 @@ class TransformersEmbedder implements Embedder {
     }
 }
 
+export type EmbedderFactory = (model: EmbeddingModel) => Promise<Embedder>;
+
+let embedderFactory: EmbedderFactory | null = null;
+
+/**
+ * Makes createEmbedder return what `factory` builds instead of loading the
+ * model in this isolate. `null` restores local loading.
+ */
+export function setEmbedderFactory(factory: EmbedderFactory | null): void {
+    embedderFactory = factory;
+}
+
 export async function createEmbedder(model: EmbeddingModel): Promise<Embedder> {
+    if (embedderFactory) return embedderFactory(model);
+
     let transformers: any;
     try {
         transformers = await import('@xenova/transformers');

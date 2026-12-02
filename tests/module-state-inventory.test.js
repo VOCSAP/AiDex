@@ -27,6 +27,7 @@ const INVENTORY = {
     'commands/global/global-query.ts:cacheEnabled': SET_AT_WORKER_BOOT,
     'commands/global/global-query.ts:queryCache': 'per isolate; switched off in a shared process, where one isolate cannot invalidate another',
     'db/busy-timeout.ts:busyTimeoutMs': SET_AT_WORKER_BOOT,
+    'embeddings/embedder.ts:embedderFactory': SET_AT_WORKER_BOOT,
     'embeddings/embedder.ts:embedders': 'per isolate; a shared process swaps createEmbedder for a remote embedder',
     'embeddings/index.ts:_instance': PER_ISOLATE,
     'embeddings/store.ts:_db': 'per isolate connection to global.db, closed at shutdown',

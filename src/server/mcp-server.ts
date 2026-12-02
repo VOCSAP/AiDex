@@ -11,7 +11,13 @@ import {
 import { registerTools, handleToolCall } from './tools.js';
 import { PRODUCT_NAME, PRODUCT_NAME_LOWER, PRODUCT_VERSION } from '../constants.js';
 
-export function createServer() {
+export interface McpServerOptions {
+    /** AIDEX_TOOLS_DISABLE as the session holds it: `null` when not defined, left out to read the environment. */
+    toolsDisable?: string | null;
+}
+
+/** An SDK Server with the AiDex tool handlers, not yet bound to a transport. */
+export function buildMcpServer(options: McpServerOptions = {}): Server {
     const server = new Server(
         {
             name: PRODUCT_NAME_LOWER,
@@ -27,7 +33,7 @@ export function createServer() {
     // Register tool list handler
     server.setRequestHandler(ListToolsRequestSchema, async () => {
         return {
-            tools: registerTools(),
+            tools: registerTools(options.toolsDisable),
         };
     });
 
@@ -35,6 +41,12 @@ export function createServer() {
     server.setRequestHandler(CallToolRequestSchema, async (request) => {
         return handleToolCall(request.params.name, request.params.arguments ?? {});
     });
+
+    return server;
+}
+
+export function createServer() {
+    const server = buildMcpServer();
 
     return {
         async start() {

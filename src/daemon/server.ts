@@ -1,0 +1,380 @@
+/**
+ * The daemon's TCP listener: handshake, sessions, control requests, and the
+ * state file that tells relays where to connect.
+ */
+
+import { randomBytes } from 'crypto';
+import { createServer, type Server as NetServer, type Socket } from 'net';
+import { pendingBackground } from '../commands/background-tasks.js';
+import { daemonMac, isNonce, macEquals, newNonce, relayMac } from './auth.js';
+import {
+    FrameReader,
+    FrameType,
+    MAX_PAYLOAD,
+    PROTO_MAX,
+    PROTO_MIN,
+    ProtocolError,
+    encodeFrame,
+    encodeJson,
+    type ErrorCode,
+    type Frame,
+} from './protocol.js';
+import { MAX_IN_FLIGHT, Session, parseHello } from './session.js';
+import { removeOwnStateFile, writeStateFile, type DaemonState } from './state-file.js';
+
+export interface DaemonLimits {
+    sessions: number;
+    preAuthConnections: number;
+    handshakeMs: number;
+    inFlight: number;
+    drainMs: number;
+}
+
+export const DEFAULT_LIMITS: DaemonLimits = {
+    sessions: 64,
+    preAuthConnections: 16,
+    handshakeMs: 9000,
+    inFlight: MAX_IN_FLIGHT,
+    drainMs: 10000,
+};
+
+export interface DaemonServerOptions {
+    key: Buffer;
+    codeRoot: string;
+    buildId: string;
+    statePath: string;
+    startedAtMs: number;
+    limits?: Partial<DaemonLimits>;
+    /** Called after a CONTROL stop request has been answered. */
+    onStopRequested?: () => void;
+}
+
+export interface DaemonServer {
+    readonly port: number;
+    readonly instance: string;
+    sessionCount(): number;
+    preAuthCount(): number;
+    /** Removes the state file, stops listening, lets calls in flight finish, then closes every connection. */
+    close(): Promise<void>;
+}
+
+const GLOBAL_ENV_NAMES = ['AIDEX_SUCCESS_MODE', 'AIDEX_INIT_SUCCESS_MODE', 'AIDEX_LLM_MODEL'] as const;
+
+function globalEnv(): Record<string, string | null> {
+    return Object.fromEntries(GLOBAL_ENV_NAMES.map((name) => [name, process.env[name] ?? null]));
+}
+
+type Stage = 'auth' | 'hello' | 'session' | 'control' | 'closed';
+
+export async function startDaemonServer(options: DaemonServerOptions): Promise<DaemonServer> {
+    const limits: DaemonLimits = { ...DEFAULT_LIMITS, ...options.limits };
+    const instance = randomBytes(32).toString('base64url');
+    const sessions = new Map<string, Session>();
+    const connections = new Set<Conn>();
+    let preAuth = 0;
+    let shuttingDown = false;
+    let state: DaemonState;
+
+    class Conn {
+        stage: Stage = 'auth';
+        session?: Session;
+        private readonly reader = new FrameReader();
+        private readonly daemonNonce = newNonce();
+        private challengeRaw: Buffer;
+        private authRaw?: Buffer;
+        private proto = PROTO_MIN;
+        private countedPreAuth = true;
+        private readonly timer: NodeJS.Timeout;
+        private finish!: () => void;
+        readonly done = new Promise<void>((resolve) => {
+            this.finish = resolve;
+        });
+
+        constructor(private readonly socket: Socket) {
+            connections.add(this);
+            preAuth += 1;
+            socket.setNoDelay(true);
+            socket.on('data', (chunk) => this.onData(chunk));
+            socket.on('error', () => socket.destroy());
+            socket.on('close', () => this.onClose());
+            this.timer = setTimeout(() => socket.destroy(), limits.handshakeMs);
+            this.challengeRaw = Buffer.from(JSON.stringify({
+                proto_min: PROTO_MIN,
+                proto_max: PROTO_MAX,
+                daemon_nonce: this.daemonNonce,
+                instance,
+            }), 'utf-8');
+            this.write(encodeFrame(FrameType.CHALLENGE, this.challengeRaw));
+        }
+
+        private write(data: Buffer): void {
+            if (!this.socket.destroyed) this.socket.write(data);
+        }
+
+        private sendFrame(type: number, payload?: string): void {
+            this.write(encodeFrame(type, payload));
+        }
+
+        private refuse(code: ErrorCode, message: string): void {
+            this.stage = 'closed';
+            this.write(encodeJson(FrameType.ERROR, { code, message }));
+            this.socket.end();
+        }
+
+        private onData(chunk: Buffer): void {
+            let frames: Frame[];
+            try {
+                frames = this.reader.push(chunk);
+            } catch (err) {
+                if (!(err instanceof ProtocolError)) throw err;
+                this.socket.destroy();
+                return;
+            }
+            for (const frame of frames) {
+                if (this.stage === 'closed') return;
+                this.onFrame(frame);
+            }
+        }
+
+        private onFrame(frame: Frame): void {
+            switch (this.stage) {
+                case 'auth':
+                    this.onAuth(frame);
+                    return;
+                case 'hello':
+                    this.onFirstFrame(frame);
+                    return;
+                case 'session':
+                    if (frame.type === FrameType.BYE) {
+                        this.socket.end();
+                        return;
+                    }
+                    this.session?.handleFrame(frame);
+                    return;
+                default:
+                    return;
+            }
+        }
+
+        private onAuth(frame: Frame): void {
+            if (frame.type !== FrameType.AUTH) {
+                this.socket.destroy();
+                return;
+            }
+            let auth: Record<string, unknown>;
+            try {
+                const parsed: unknown = JSON.parse(frame.payload.toString('utf-8'));
+                if (typeof parsed !== 'object' || parsed === null) throw new Error('not an object');
+                auth = parsed as Record<string, unknown>;
+            } catch {
+                this.socket.destroy();
+                return;
+            }
+            const { relay_nonce: relayNonce, proto_min: protoMin, proto_max: protoMax } = auth;
+            if (!isNonce(relayNonce) || !Number.isInteger(protoMin) || !Number.isInteger(protoMax)) {
+                this.socket.destroy();
+                return;
+            }
+            const expected = relayMac(options.key, {
+                daemonNonce: this.daemonNonce,
+                relayNonce,
+                challenge: this.challengeRaw,
+                protoMin: protoMin as number,
+                protoMax: protoMax as number,
+            });
+            if (!macEquals(expected, auth.mac)) {
+                this.socket.destroy();
+                return;
+            }
+            const proto = Math.min(PROTO_MAX, protoMax as number);
+            if (proto < PROTO_MIN || proto < (protoMin as number)) {
+                this.refuse('proto_mismatch', `daemon speaks ${PROTO_MIN}..${PROTO_MAX}`);
+                return;
+            }
+            this.authRaw = frame.payload;
+            this.proto = proto;
+            this.sendFrame(FrameType.AUTH_OK, JSON.stringify({
+                proto,
+                mac: daemonMac(options.key, {
+                    relayNonce,
+                    daemonNonce: this.daemonNonce,
+                    challenge: this.challengeRaw,
+                    auth: this.authRaw,
+                    proto,
+                }),
+            }));
+            this.leavePreAuth();
+            this.reader.maxPayload = MAX_PAYLOAD;
+            this.stage = 'hello';
+        }
+
+        private onFirstFrame(frame: Frame): void {
+            if (shuttingDown) {
+                this.refuse('shutting_down', 'daemon is shutting down');
+                return;
+            }
+            if (frame.type === FrameType.HELLO) {
+                this.onHello(frame);
+            } else if (frame.type === FrameType.CONTROL) {
+                this.onControl(frame);
+            } else {
+                this.refuse('hello_invalid', `expected HELLO, got frame type ${frame.type}`);
+            }
+        }
+
+        private onHello(frame: Frame): void {
+            const result = parseHello(frame.payload, { proto: this.proto, codeRoot: options.codeRoot });
+            if (!result.ok) {
+                this.refuse(result.code, result.message);
+                return;
+            }
+            if (sessions.size >= limits.sessions) {
+                this.refuse('session_limit', `${limits.sessions} sessions are open`);
+                return;
+            }
+            const id = randomBytes(8).toString('hex');
+            const session = new Session(id, result.hello, (type, payload) => this.sendFrame(type, payload), limits.inFlight);
+            sessions.set(id, session);
+            this.session = session;
+            this.stage = 'session';
+            clearTimeout(this.timer);
+            session.open().then(
+                () => this.sendFrame(FrameType.WELCOME, JSON.stringify({
+                    session_id: id,
+                    build_id: options.buildId,
+                    global_env: globalEnv(),
+                })),
+                () => this.socket.destroy(),
+            );
+        }
+
+        private onControl(frame: Frame): void {
+            let op: unknown;
+            try {
+                op = (JSON.parse(frame.payload.toString('utf-8')) as { op?: unknown }).op;
+            } catch {
+                op = undefined;
+            }
+            if (op !== 'status' && op !== 'stop') {
+                this.refuse('control_invalid', 'CONTROL op must be "status" or "stop"');
+                return;
+            }
+            this.stage = 'control';
+            clearTimeout(this.timer);
+            const reply = op === 'status'
+                ? { ok: true, ...status() }
+                : { ok: true, stopping: true };
+            this.write(encodeJson(FrameType.CONTROL, reply));
+            this.socket.end();
+            if (op === 'stop') options.onStopRequested?.();
+        }
+
+        private leavePreAuth(): void {
+            if (this.countedPreAuth) {
+                this.countedPreAuth = false;
+                preAuth -= 1;
+            }
+        }
+
+        get idle(): boolean {
+            return this.stage !== 'session' || (this.session?.inFlight ?? 0) === 0;
+        }
+
+        end(): void {
+            this.socket.end();
+        }
+
+        destroy(): void {
+            this.socket.destroy();
+        }
+
+        private onClose(): void {
+            this.stage = 'closed';
+            clearTimeout(this.timer);
+            this.leavePreAuth();
+            connections.delete(this);
+            this.finish();
+            if (this.session) {
+                sessions.delete(this.session.id);
+                void this.session.close();
+            }
+        }
+    }
+
+    function status() {
+        return {
+            pid: state.pid,
+            instance: state.instance,
+            port: state.port,
+            started_at_ms: state.started_at_ms,
+            uptime_ms: Date.now() - state.started_at_ms,
+            code_root: state.code_root,
+            build_id: state.build_id,
+            sessions: sessions.size,
+            in_flight: [...sessions.values()].reduce((n, s) => n + s.inFlight, 0),
+        };
+    }
+
+    const net: NetServer = createServer((socket) => {
+        if (shuttingDown || preAuth >= limits.preAuthConnections) {
+            socket.destroy();
+            return;
+        }
+        new Conn(socket);
+    });
+    await new Promise<void>((resolve, reject) => {
+        net.once('error', reject);
+        net.listen({ host: '127.0.0.1', port: 0 }, () => {
+            net.off('error', reject);
+            resolve();
+        });
+    });
+    const port = (net.address() as { port: number }).port;
+    state = {
+        pid: process.pid,
+        started_at_ms: options.startedAtMs,
+        instance,
+        port,
+        code_root: options.codeRoot,
+        build_id: options.buildId,
+        proto_min: PROTO_MIN,
+        proto_max: PROTO_MAX,
+    };
+    writeStateFile(options.statePath, state);
+
+    let closing: Promise<void> | undefined;
+    async function close(): Promise<void> {
+        if (closing) return closing;
+        closing = (async () => {
+            removeOwnStateFile(options.statePath, { pid: process.pid, instance });
+            shuttingDown = true;
+            net.close();
+            for (const conn of connections) if (conn.idle && conn.stage !== 'control') conn.end();
+            const deadline = Date.now() + limits.drainMs;
+            const busy = () => [...connections].some((c) => !c.idle);
+            while (busy() && Date.now() < deadline) {
+                await new Promise((resolve) => setTimeout(resolve, 25));
+                for (const conn of connections) if (conn.idle && conn.stage !== 'control') conn.end();
+            }
+            await Promise.race([
+                pendingBackground(),
+                new Promise((resolve) => setTimeout(resolve, Math.max(0, deadline - Date.now()))),
+            ]);
+            const control = [...connections].filter((c) => c.stage === 'control');
+            await Promise.race([
+                Promise.all(control.map((c) => c.done)),
+                new Promise((resolve) => setTimeout(resolve, 1000)),
+            ]);
+            for (const conn of connections) conn.destroy();
+        })();
+        return closing;
+    }
+
+    return {
+        port,
+        instance,
+        sessionCount: () => sessions.size,
+        preAuthCount: () => preAuth,
+        close,
+    };
+}

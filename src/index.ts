@@ -503,8 +503,23 @@ async function main() {
         return;
     }
 
+    if (args[0] === 'daemon') {
+        if (args[1] === 'run') {
+            const { runDaemon } = await import('./daemon/main.js');
+            await runDaemon();
+            return;
+        }
+        if (args[1] === 'status' || args[1] === 'stop') {
+            const { runControlCommand } = await import('./daemon/control.js');
+            process.exitCode = await runControlCommand(args[1]);
+            return;
+        }
+        console.error(`Usage: ${PRODUCT_NAME_LOWER} daemon run|status|stop`);
+        process.exit(2);
+    }
+
     if (args[0] !== undefined) {
-        console.error(`Unknown subcommand: ${args[0]}\nAvailable subcommands: can, coverage, outline, scan, init, rebuild-index, global-init, viewer, update, settings, remove, session, global-status, global-refresh, setup, unsetup`);
+        console.error(`Unknown subcommand: ${args[0]}\nAvailable subcommands: can, coverage, outline, scan, init, rebuild-index, global-init, viewer, update, settings, remove, session, global-status, global-refresh, setup, unsetup, daemon`);
         process.exit(2);
     }
 

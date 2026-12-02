@@ -1,0 +1,85 @@
+/**
+ * `aidex daemon run`: the shared daemon process. The native addons and every
+ * module a session needs are loaded before the port is opened, so a relay that
+ * sees the port can talk at once and a daemon that cannot serve never publishes.
+ */
+
+import { readFileSync } from 'fs';
+import { join } from 'path';
+import { loadKey } from './auth.js';
+import { canonicalCodeRoot, keyPath, ownBuildDir, stateFilePath } from './state-file.js';
+
+/** Exit status that tells a relay the native addons do not load under this node. */
+export const EXIT_ADDONS = 3;
+
+function readBuildId(buildDir: string): string {
+    try {
+        return readFileSync(join(buildDir, '.build-id'), 'utf-8').trim();
+    } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === 'ENOENT') return 'unknown';
+        throw err;
+    }
+}
+
+async function loadNativeAddons(): Promise<void> {
+    try {
+        const { default: Database } = await import('better-sqlite3');
+        new Database(':memory:').close();
+        await import('../parser/tree-sitter.js');
+    } catch (err) {
+        console.error(
+            `aidex daemon: a native addon does not load under ${process.execPath} (node ${process.version}): ${(err as Error).message}\n`
+            + 'Set AIDEX_NODE to the node binary the addons were built for, or run npm rebuild.',
+        );
+        process.exit(EXIT_ADDONS);
+    }
+}
+
+export async function runDaemon(): Promise<void> {
+    const buildDir = ownBuildDir();
+    const codeRoot = canonicalCodeRoot(buildDir);
+    let key: Buffer;
+    try {
+        key = loadKey(keyPath());
+    } catch (err) {
+        console.error(`aidex daemon: cannot use the shared key: ${(err as Error).message}`);
+        process.exit(1);
+    }
+
+    await loadNativeAddons();
+    const { startDaemonServer } = await import('./server.js');
+    const { ModelManager } = await import('./model-manager.js');
+    const { remoteEmbedderFactory } = await import('./remote-embedder.js');
+    const { setEmbedderFactory } = await import('../embeddings/embedder.js');
+    const { freeLogHub } = await import('../loghub/log-server.js');
+    const { stopViewer } = await import('../viewer/server.js');
+
+    const models = new ModelManager();
+    setEmbedderFactory(remoteEmbedderFactory((model) => (texts) => models.embed(model, texts)));
+
+    process.on('unhandledRejection', (reason) => {
+        console.error('aidex daemon: unhandled rejection:', reason);
+    });
+
+    let stopping = false;
+    const stop = async () => {
+        if (stopping) return;
+        stopping = true;
+        await server.close();
+        await models.close();
+        freeLogHub();
+        stopViewer();
+        process.exit(0);
+    };
+    const server = await startDaemonServer({
+        key,
+        codeRoot,
+        buildId: readBuildId(buildDir),
+        statePath: stateFilePath(codeRoot),
+        startedAtMs: Math.round(Date.now() - process.uptime() * 1000),
+        onStopRequested: () => void stop(),
+    });
+    process.on('SIGTERM', () => void stop());
+    process.on('SIGINT', () => void stop());
+    console.error(`aidex daemon listening on 127.0.0.1:${server.port}, instance ${server.instance}`);
+}
