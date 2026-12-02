@@ -309,7 +309,9 @@ Force décisive : le volume. `scan` est retiré de `tools/list` par défaut et c
 | `save_path` | `screenshot` | dossier d'écriture |
 | `dependency` | `link`, `unlink` | `link` cherche l'index sous ce chemin (`validateIndex`, `src/commands/link.ts:79`), puis l'enregistre et le compare tel quel en SQL (`WHERE path = ?`, `:99-100`, `:114`) ; `unlink` supprime par la même égalité (`:148-149`). Laissé relatif, l'index serait cherché sous le cwd du daemon, et une entrée enregistrée depuis un cwd ne serait pas retrouvée depuis un autre. |
 
-**Garde.** Un test échoue sur toute propriété de type chaîne, ou liste de chaînes, dont le nom ou la description évoque un chemin et qui n'est ni rendue absolue ni exemptée avec sa raison (`undeclaredPathProperties`, `tests/daemon-router.test.js:127-129`). Les exemptions sont la table `NOT_CWD_RELATIVE` (`src/daemon/routes.ts:90-105`), 14 entrées : chemins relatifs au projet (`file`, `files`, `subpath`), globs (`file_filter`, `project_filter`), noms (`init.name`, `screenshot.filename`), énumérations (`direction`, `scope`), `global_init.exclude` et `global_refresh.project`. Un second test tient chaque entrée des deux tables à une propriété réellement déclarée (`:136-145`).
+**Garde.** Un test échoue sur toute propriété de type chaîne, ou liste de chaînes, dont le nom ou la description évoque un chemin et qui n'est ni rendue absolue ni exemptée avec sa raison (`undeclaredPathProperties`, `tests/daemon-router.test.js:128`). Les exemptions sont la table `NOT_CWD_RELATIVE` (`src/daemon/routes.ts:90-106`), 15 entrées : chemins relatifs au projet (`file`, `files`, `subpath`), globs (`file_filter`, `project_filter`), noms (`init.name`, `screenshot.filename`), énumérations (`direction`, `scope`), `global_init.exclude`, `global_refresh.project` et `log.value`. Un second test tient chaque entrée des deux tables à une propriété réellement déclarée (`:174`). Depuis le sous-lot 4b, la garde échoue aussi sur toute propriété dont elle ne sait pas lire la forme de schéma (union `anyOf`/`oneOf`/`allOf`, objet, liste imbriquée), au lieu de la laisser passer (DÉDUIT, `shape`, `src/daemon/routes.ts:143-152`) ; c'est ce qui a imposé l'entrée `log.value`.
+
+**Chemin relatif à un lecteur, refusé (sous-lot 4b).** Un argument rendu absolu qui vaut `C:` ou `C:foo` fait échouer l'appel avec une erreur qui nomme l'argument, avant tout handler (DÉDUIT, `DRIVE_RELATIVE` et `absolutize`, `src/daemon/routes.ts:182-202`). Raison : sous Windows une telle forme désigne le répertoire courant de ce lecteur dans le processus du daemon, pas dans la session, et `isAbsolute` la rend fausse, donc `resolve(cwd, valeur)` la complétait en silence par un dossier sans rapport avec la session. Le refus ne porte que sur les arguments de la liste ci-dessus.
 
 **Limite connue, acceptée : `global_refresh.project`.** L'argument accepte un nom de projet ou un chemin, donc le routeur ne peut pas le rendre absolu sans casser le cas du nom. Le handler ne le résout pas non plus : il le compare, barres obliques normalisées, au nom puis au chemin enregistré de chaque projet (`src/commands/global/global-refresh.ts:59-64`). Un chemin relatif ne désigne donc aucun projet, et l'appel rafraîchit zéro projet sans erreur. Le serveur direct se comporte de même : ce n'est pas une régression du daemon. Recours : passer le nom du projet ou son chemin absolu.
 
@@ -326,7 +328,9 @@ Hors cette limite, les handlers ne reçoivent plus jamais un chemin que `resolve
 3. **`aidex_query`** reste en voie `read`. Quand la voie d'écriture du projet est occupée, le routeur lui passe un drapeau interne (`skipStaleReindex`, absent du schéma MCP) : elle rend son résultat avec `staleFiles`, forme que `QueryResult` porte déjà.
 4. **Écrivains hors du daemon.** Une CLI, un hook, un serveur de repli ou un second daemon écrivent sans passer par la file, et `init` tient une transaction unique. Avec le `busy_timeout` de 5 s, une `aidex_query` bloquerait son worker jusqu'à 3 fois 5 s (DÉDUIT, §2.3), et le drapeau du point 3 ne voit pas ces écrivains. Dans le daemon, le délai est donc ramené à 250 ms pour la réindexation à la volée et à 1 s pour les outils `write`. À l'échéance : `aidex_query` rend son résultat avec `staleFiles`, un outil `write` rend l'erreur de verrou actuelle. Les valeurs 250 ms et 1 s sont SUPPOSÉES, à régler sur la mesure d'attente du §5.3.
 
-   Périmètre du réglage : sur les 20 ouvertures de base du code, le lot 1 règle celles de l'index de projet (`src/db/database.ts:24`), de `global.db` (`src/db/global-database.ts:87`) et du store d'embeddings (`src/embeddings/store.ts:52,291`). Les ouvertures de `settings` et du viewer gardent 5 s : elles tournent dans le worker hôte, hors du pool court. Le réglage se fait par module, donc par isolat : il n'est juste que pour un worker qui traite un appel à la fois. Le worker de recherche, qui en traite plusieurs, garde un seul délai pour tous ses appels.
+   Périmètre du réglage : sur les 20 ouvertures de base du code, le lot 1 règle celles de l'index de projet (`src/db/database.ts:24`), de `global.db` (`src/db/global-database.ts:87`) et du store d'embeddings (`src/embeddings/store.ts:52,291`). Les ouvertures de `settings` et du viewer gardent 5 s : elles tournent dans le worker hôte, hors du pool court.
+
+   **Le délai est porté par appel, pas par module (sous-lot 4b).** Le routeur calcule le délai de chaque appel (`busyMs`), et l'exécuteur le pose pour la durée de cet appel et de tout ce qu'il attend, par `AsyncLocalStorage` (`runWithBusyTimeout`, `src/db/busy-timeout.ts:15,30-32` ; appelé dans `src/daemon/worker.ts:52` et `src/daemon/executor.ts:38`, DÉDUIT). Le délai d'appel l'emporte sur le réglage de module (`effective`, `:34-37`). La première version posait un état de module, remis à zéro en fin d'appel : un appel entrelacé dans le même isolat héritait du délai d'un autre. La restriction « juste seulement pour un worker qui traite un appel à la fois » ne tient donc plus : les voies `search` et `host`, qui traitent plusieurs appels dans un même fil, ont chacune leur délai par appel.
 
 Écarté : affinité projet vers worker ; s'en remettre au `busy_timeout` de 5 s.
 
@@ -334,13 +338,35 @@ Hors cette limite, les handlers ne reçoivent plus jamais un chemin que `resolve
 
 **DÉCISION : pool court de 2 à N workers, N = 4 par défaut (`AIDEX_DAEMON_WORKERS`, 2 à 16). Deux workers sont créés au démarrage. Un appel qui trouve tous les workers occupés attend en file ; un worker de plus n'est créé que si l'appel le plus ancien de la file attend depuis plus de 300 ms. Le pool revient à 2 après 60 s d'inactivité et sans tâche de fond.**
 
-Pourquoi une file plutôt qu'une création immédiate. Créer un worker prend environ 300 ms, un appel environ 3 ms (§2.3). Créer dès que tous les workers sont occupés ferait payer 300 ms pour éviter une attente cent fois plus courte, et 35 à 44 Mo pour rien. Un worker de plus ne sert que si le blocage dure plus que sa propre création : d'où le seuil. La valeur de 300 ms est SUPPOSÉE.
+Pourquoi une file plutôt qu'une création immédiate. Créer un worker prend environ 300 ms, un appel environ 3 ms (§2.3). Créer dès que tous les workers sont occupés ferait payer 300 ms pour éviter une attente cent fois plus courte, et 34 Mo WS ou 43 Mo privés pour rien (§8). Un worker de plus ne sert que si le blocage dure plus que sa propre création : d'où le seuil. La valeur de 300 ms est SUPPOSÉE.
 
-Pourquoi un plancher de 2 et non de 1. Avec un seul worker, l'appel d'une session attend derrière la réindexation d'une autre, 60 à 400 ms, puis jusqu'à 300 ms de création : c'est exactement ce que la décision 3 de l'opérateur interdit. Avec deux, il faut deux blocages simultanés pour qu'une session attende. Le prix est un worker, environ 35 Mo WS et 44 Mo privés. Réouverture dans les deux sens : `daemon status` rend le compteur d'attentes en file (nombre, attente maximale, attentes de plus de 50 ms) ; s'il reste à zéro avec un seul worker, le plancher redescend à 1.
+Pourquoi un plancher de 2 et non de 1. Avec un seul worker, l'appel d'une session attend derrière la réindexation d'une autre, 60 à 400 ms, puis jusqu'à 300 ms de création : c'est exactement ce que la décision 3 de l'opérateur interdit. Avec deux, il faut deux blocages simultanés pour qu'une session attende. Le prix est un worker, 34 Mo WS et 43 Mo privés (§8). Réouverture dans les deux sens : `daemon status` rend le compteur d'attentes en file (nombre, attente maximale, attentes de plus de 50 ms) ; s'il reste à zéro avec un seul worker, le plancher redescend à 1.
 
 - Pire attente en voie courte : 300 ms de seuil plus 300 ms de création, soit 600 ms, quand tous les workers sont pris par des blocages longs (DÉDUIT). Les blocages longs de cette voie sont une réindexation de 400 ms, ou 3 fois 250 ms face à un écrivain externe (§5.2).
 - Les tâches de plusieurs secondes n'entrent jamais dans ce pool : voie `long`.
 - La demande réelle de concurrence n'est pas mesurée (§9). N, le plancher et le seuil se recalibrent sur le compteur d'attentes, pas sur une intuition.
+
+**État livré par le sous-lot 4b (commit `4470ac6`).** Constantes de `POOL_DEFAULTS` et `WORKER_CEILING` (`src/daemon/pool.ts:11-21`, DÉDUIT par lecture). **Aucune de ces valeurs n'est mesurée : toutes sont SUPPOSÉES.**
+
+| Constante | Valeur | Effet à l'échéance |
+|---|---|---|
+| Plancher, plafond par défaut | 2, 4 | les 2 workers du plancher sont prêts avant que le daemon ouvre son port (`pool.start()`, `src/daemon/main.ts:71`) |
+| `AIDEX_DAEMON_WORKERS` | entier de 2 à 16 | règle le plafond seulement, pas le plancher. Absente ou vide : 4. Toute autre valeur (hors bornes, décimale, texte) : 4, plus une ligne sur stderr du daemon (`parseWorkerCeiling`, `pool.ts:24-32` ; `main.ts:65-66`) |
+| Seuil de création | 300 ms | un worker de plus, un seul à la fois, quand l'appel le plus ancien de la file a attendu ce délai (`armSpawn`, `pool.ts:427-441`) |
+| Retour au plancher | 60 s | un worker au-dessus du plancher, sans appel ni tâche de fond, est terminé (`becameIdle`, `pool.ts:413-424`) |
+| Borne par appel d'outil | 60 s | voir ci-dessous |
+| Démarrage d'un worker | 30 s | sans message `ready`, le worker est terminé ; si c'était le seul, les appels en file échouent (`pool.ts:73-78,361-366`) |
+| Attente à la fermeture | 10 s | §6.3 |
+
+**Borne de 60 s par appel d'outil, pool court seulement.** Un appel des voies `read` ou `write` sans réponse après 60 s rend une erreur qui nomme l'outil et le délai (`<outil> did not answer within 60000 ms; its worker was stopped`), et son worker est terminé (`WorkerSlot.run`, `pool.ts:132-141`). Aucune voie n'est retenue : la promesse de tâche de fond de l'appel est résolue au même instant, donc le routeur rend la voie d'écriture du projet. Le worker est recréé si le pool passe sous le plancher (`onExit`, `pool.ts:373-382`), et `daemon status` compte l'événement (`timeouts`, distinct de `crashes`). Sans cette borne, un handler bloqué tiendrait un worker du pool et la voie d'écriture de son projet jusqu'à l'arrêt du daemon.
+
+Trois limites de cette borne, DÉDUITES du code :
+
+- **Elle ne couvre pas la voie `long`.** `EphemeralExecutor.run` appelle `slot.run(call)` sans délai (`pool.ts:486`), alors que le pool passe `callTimeoutMs` (`pool.ts:404`). C'est cohérent avec la voie : un `init` ou un `scan` de dossier personnel dépasse 60 s (§5.1). Conséquence : un appel `long` bloqué tient sa place parmi les 2 tâches longues, et `init` la voie d'écriture de son projet, jusqu'à l'arrêt du daemon. Le message du commit se lit comme si la borne couvrait aussi cette voie ; le code dit le contraire.
+- **Elle ne couvre pas les voies `search` et `host`**, exécutées dans le fil du daemon (§5.4).
+- **Elle déroge à la règle du §5.2**, « jamais arrêté avec une tâche de fond en cours » : terminer le worker coupe aussi les tâches de fond laissées par ses appels précédents (`onExit`, `pool.ts:195`). Un embedding de fond peut donc être perdu sur un délai dépassé. Résidu accepté au même titre que celui du §5.2 : l'embedding est « au mieux ».
+
+**Compteur d'attentes.** `daemon status` rend, sous `pool`, `queuedCalls`, `maxWaitMs` et `waitsOver50Ms` (`pool.ts:267,397-402`), plus les fils vivants prouvés par un aller-retour (`alive_threads`, `main.ts:98`). C'est l'instrument de la réouverture du plancher annoncée plus haut.
 
 ### 5.4 Workers de modèle, worker de recherche, éviction
 
@@ -349,6 +375,23 @@ Pourquoi un plancher de 2 et non de 1. Avec un seul worker, l'appel d'une sessio
 **DÉCISION : la couture est `createEmbedder`.** Dans tout worker du daemon, `createEmbedder(model)` rend un `Embedder` distant qui envoie les textes au worker du modèle par `MessagePort`. Aucun autre isolat ne charge de modèle ; `pipeline.ts` et `search.ts` restent inchangés ; une recherche sur des projets de modèles différents fonctionne sans cas particulier. La table `modelId` vers `Embedder` existe déjà (`getEmbedder`, commit `1898e78`) et `createEmbedder` n'a qu'un appelant : la couture tient en un point.
 
 **Worker de recherche.** `aidex_search` s'y exécute, sans modèle, 8 en vol au plus : une recherche n'attend jamais le rerank d'une autre.
+
+**État livré par le sous-lot 4b : la cible ci-dessus n'est pas encore atteinte pour `search` et `host`.** Câblage réel (`src/daemon/main.ts:68-72`, DÉDUIT) :
+
+| Voie | Exécuteur au sous-lot 4b |
+|---|---|
+| `read`, `write` | pool court (`Pool`) |
+| `long` : `init`, `global_init`, `screenshot`, `windows`, `scan` (`src/daemon/routes.ts:58-62`) | un worker éphémère par appel (`EphemeralExecutor`), terminé quand l'appel et ses tâches de fond sont finis (`pool.ts:480-488`) |
+| `search` : `search` | **fil principal du daemon** (`InThreadExecutor`) |
+| `host` : `viewer`, `settings`, `log` | **fil principal du daemon** (`InThreadExecutor`) |
+
+Le worker de recherche et le worker hôte (§5.5) restent à livrer ; le team-lead les place au lot 5 de la carte `749334ac` (RAPPORTÉ, aucune trace dans le code). D'ici là, la partie synchrone d'une recherche ou d'un appel `host` s'exécute dans le fil qui porte le protocole de toutes les sessions, et aucune borne de 60 s ne s'y applique (§5.3). Les plafonds du routeur (8 recherches, un appel `host` à la fois) tiennent, eux, depuis le sous-lot 4a.
+
+**Chaque worker d'outils passe ses embeddings par les workers de modèle.** À sa création, un worker du pool ou éphémère reçoit un `MessagePort` vers le `ModelManager` et pose l'`Embedder` distant (`src/daemon/worker.ts:40-45`, `pool.ts:70-72`). Le fil principal fait de même pour `search` et `host` (`main.ts:63`).
+
+**Borne de 120 s par requête d'embedding (SUPPOSÉE, non mesurée).** Une requête sans réponse après 120 s fait terminer son worker de modèle (`requestTimeoutMs`, `src/daemon/model-manager.ts:32,99,217-221`, DÉDUIT) ; le prochain appel sur ce modèle en crée un neuf. Conséquence : les autres requêtes en vol sur ce worker tombent avec lui. La valeur doit rester au-dessus du chargement à froid d'un modèle plus un lot, ce qui n'est pas mesuré ; et elle dépasse la borne de 60 s du pool, donc un appel `read` ou `write` bloqué sur un embedding est coupé par son worker d'outils avant que le worker de modèle ne le soit.
+
+**Défaut corrigé au sous-lot 4b (RAPPORTÉ, message du commit `4470ac6`).** Sur un port partagé, l'attente et la numérotation des requêtes étaient tenues par modèle : deux modèles en vol sur le même worker d'outils pouvaient recevoir les vecteurs l'un de l'autre. L'état est maintenant unique par port.
 
 **Éviction, par inactivité :**
 
@@ -425,6 +468,9 @@ Toute sortie commence par le retrait du fichier d'état (§4.1).
 
 - **Inactivité** : `AIDEX_DAEMON_IDLE_SEC` secondes sans session (600 par défaut, 0 pour jamais). Fermer l'écoute, attendre les poignées de main en cours, recompter, sortir si zéro.
 - **Arrêt demandé** : refuser les nouvelles sessions, laisser finir les appels en vol et les tâches de fond (10 s au plus), puis fermer.
+
+  Séquence livrée au sous-lot 4b (`stop`, `src/daemon/main.ts:80-89`, DÉDUIT), dans cet ordre : le serveur ferme l'écoute et attend ses sessions, 10 s au plus (`drainMs`, `src/daemon/server.ts:39,367`) ; puis le pool et les workers éphémères ferment en parallèle, 10 s au plus (`closeWaitMs`, `src/daemon/pool.ts:18,323,498`) ; puis les workers de modèle, le Log Hub et le viewer. Pendant sa fermeture, le pool refuse les appels encore en file (`the daemon is shutting down`), attend qu'aucun worker n'ait d'appel ni de tâche de fond, puis termine tous les workers ; à l'échéance il les termine quand même. **Les deux attentes de 10 s se suivent : le pire cas est de l'ordre de 20 s, pas de 10** (DÉDUIT ; la seconde ne s'ouvre que si un appel ou une tâche de fond a survécu à la première). Les deux valeurs sont SUPPOSÉES. À l'échéance, une tâche de fond en cours est coupée : même dérogation au §5.2 que la borne de 60 s (§5.3).
+- **Fermeture d'une session (sous-lot 4b).** Quand la connexion d'une session se ferme, ses appels qui attendaient encore une voie sont annulés et ne démarrent jamais (`Session.closing`, `src/daemon/session.ts:154,167,193`, DÉDUIT). Avant, ils restaient en file et s'exécutaient pour personne, en tenant une voie d'écriture ou une place longue. Un appel déjà remis à un worker n'est pas interrompu : il finit, et son résultat est jeté. Trois gardes du routeur complètent la règle (RAPPORTÉ, message du commit `4470ac6` ; relecture de `signal.aborted` dans `src/daemon/router.ts:41-44,158,162-165`) : un appel annulé dans le même tick que celui qui lui cède sa voie ne démarre pas, et un `init` annulé en attente de sa voie projet rend sa place longue.
 - **`aidex daemon stop` vaut un redémarrage tant que des relais vivent, et c'est le comportement attendu.** Le daemon répond `{ok: true, stopping: true}`, ferme, et sort. Les relais des sessions ouvertes se reconnectent, l'un d'eux relance un daemon, tous rejouent `initialize`. Il ne faut pas l'empêcher : il n'y a pas de repli en cours de session (§6.2), donc un daemon qui resterait arrêté laisserait ces sessions sans outil. Le daemon ne reste arrêté que si aucune session n'est ouverte. Pour qu'une session n'utilise plus le daemon, la relancer avec `AIDEX_DAEMON=off`. `stop` et `restart` (§6.4) ont donc le même effet dès qu'une session existe.
 - **`aidex daemon stop` face à un daemon muet** : sans réponse à `CONTROL stop` en 5 s, la commande arrête le PID du fichier d'état, après le même contrôle de `started_at_ms` à 2 s près que le relais, puis retire le fichier. C'est le seul recours quand aucun relais n'est connecté (§6.2).
 - **Fermeture** : workers de modèle terminés, connexions `global.db` fermées, viewer et Log Hub arrêtés.
@@ -464,6 +510,10 @@ Deux clones d'AiDex : un daemon par racine.
 | Recherches simultanées | 8 |
 | Workers de modèle | 3 |
 | Délai SQLite : réindexation à la volée, outil `write` | 250 ms, 1 s |
+| Workers du pool court (`AIDEX_DAEMON_WORKERS`) | plancher 2, plafond 4 par défaut, réglable de 2 à 16 |
+| Appel d'outil des voies `read` et `write` | 60 s (SUPPOSÉ), §5.3 ; aucune borne en voies `long`, `search`, `host` |
+| Requête d'embedding | 120 s (SUPPOSÉ), §5.4 |
+| Attente à la fermeture | 10 s pour les sessions, puis 10 s pour les workers (SUPPOSÉ), §6.3 |
 
 ## 8. Mémoire attendue
 
@@ -472,9 +522,10 @@ Toutes les lignes de ce tableau viennent du même instrument (`Get-Process`, WS 
 | État du daemon, sans modèle | WS | Privé | Étiquette |
 |---|---|---|---|
 | Fil principal seul, sans pool | 89 Mo | 106 Mo | MESURÉ par le lot 4 |
-| Avec 1 worker | environ 130 Mo | environ 150 Mo | estimation du lot 4 |
-| Avec 2 workers, l'état de repos retenu | environ 165 Mo | environ 195 Mo | DÉDUIT : ligne précédente plus un worker suivant (35 et 44 Mo) |
-| Avec 4 workers | environ 250 Mo | environ 290 Mo | estimation du lot 4 |
+| Avec 1 worker | environ 130 Mo | environ 150 Mo | estimation du lot 4 ; état que le daemon livré n'atteint pas (plancher de 2) |
+| **Vrai daemon, 2 workers, l'état de repos** | **174 Mo** | **202 Mo** | MESURÉ par le sous-lot 4b sur le daemon réel, fils vivants prouvés par ping et par des appels servis (RAPPORTÉ, commit `4470ac6`) ; remplace l'estimation « environ 165 / 195 » |
+| **Vrai daemon, 4 workers** | **242 Mo** | **288 Mo** | MESURÉ, même source ; remplace l'estimation « environ 250 / 290 » |
+| Un worker de plus, entre 2 et 4 | 34 Mo | 43 Mo | DÉDUIT des deux lignes précédentes : (242 - 174) / 2 et (288 - 202) / 2 |
 | Banc à 4 workers, au repos | 186 Mo | 230 Mo | MESURÉ ; base du banc 44 Mo WS, donc non additionnable aux lignes ci-dessus |
 | Banc à 4 workers, après 1600 appels | 197 à 216 Mo | 231 à 250 Mo | MESURÉ ; pic 252 et 305 |
 | Banc, workers terminés | 54 Mo | | MESURÉ |
@@ -485,7 +536,9 @@ Toutes les lignes de ce tableau viennent du même instrument (`Get-Process`, WS 
 - un worker éphémère par tâche longue en cours, de l'ordre d'un worker du pool (SUPPOSÉ) ;
 - un relais Rust par session : non mesuré.
 
-**Seuil de rentabilité.** Un serveur direct coûte environ 106 Mo privés (MESURÉ, `36a1d0a2`, même instrument). Le daemon au repos avec 2 workers coûte environ 195 Mo privés, plus les relais : égalité à 2 sessions, gain à partir de 3 (DÉDUIT, hors coût des relais et hors modèle). Le mode daemon ne rapporte donc rien à un utilisateur qui n'ouvre qu'une session, ce qui confirme qu'il doit rester optionnel (§12, Q3).
+**Seuil de rentabilité.** Un serveur direct coûte environ 106 Mo privés (MESURÉ, `36a1d0a2`, même instrument). Le daemon au repos avec 2 workers coûte 202 Mo privés (MESURÉ, tableau ci-dessus), plus les relais : 212 Mo pour deux serveurs directs contre 202 Mo, donc égalité à 2 sessions à 10 Mo près, gain à partir de 3 (DÉDUIT, hors coût des relais et hors modèle). La mesure ne déplace pas le seuil que l'estimation donnait.
+
+Lecture du coût par worker : les deux premiers coûtent ensemble 85 Mo WS et 96 Mo privés au-dessus du fil principal seul (174 - 89 et 202 - 106), soit plus par tête que les suivants (34 et 43 Mo). Cette différence est DÉDUITE de deux mesures de lots différents (lot 4 pour le fil seul, sous-lot 4b pour le daemon réel) : même instrument, mais pas le même processus, donc à ne pas lire comme un coût exact du premier worker. Le mode daemon ne rapporte donc rien à un utilisateur qui n'ouvre qu'une session, ce qui confirme qu'il doit rester optionnel (§12, Q3).
 
 Mesure finale, même instrument avant et après : carte `50a8be3a`.
 
