@@ -61,6 +61,11 @@ export interface QueryParams {
     modifiedSince?: string;
     modifiedBefore?: string;
     limit?: number;
+    /**
+     * Report stale files in `staleFiles` without reindexing them. For a host
+     * that serializes index writes itself; not part of the MCP schema.
+     */
+    skipStaleReindex?: boolean;
 }
 
 export interface QueryMatch {
@@ -132,6 +137,9 @@ export function query(params: QueryParams): QueryResult {
     const stale = first.success ? findStaleFiles(params.path, indexedHashes) : [];
     if (stale.length === 0) {
         return { ...first, staleFiles: [] };
+    }
+    if (params.skipStaleReindex) {
+        return { ...first, staleFiles: stale.map(f => f.path) };
     }
 
     // Runs after `runQuery` has closed its read connection, so `update` and

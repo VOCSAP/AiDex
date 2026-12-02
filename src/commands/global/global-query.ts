@@ -76,6 +76,14 @@ export function invalidateGlobalCache(): void {
     queryCache.clear();
 }
 
+let cacheEnabled = true;
+
+/** Off for a host where `invalidateGlobalCache()` in one isolate cannot reach another. */
+export function setGlobalQueryCacheEnabled(enabled: boolean): void {
+    cacheEnabled = enabled;
+    if (!enabled) queryCache.clear();
+}
+
 // ============================================================
 // Implementation
 // ============================================================
@@ -86,7 +94,7 @@ export function globalQuery(params: GlobalQueryParams): GlobalQueryResult {
     const limitTotal = params.limitTotal ?? 100;
 
     // Check cache before opening DB
-    if (!params.noCache) {
+    if (cacheEnabled && !params.noCache) {
         const cacheKey = getCacheKey(params.term, mode, params.projectFilter, params.tagFilter);
         const cached = queryCache.get(cacheKey);
         if (cached && (Date.now() - cached.timestamp) < CACHE_TTL) {
@@ -204,12 +212,14 @@ export function globalQuery(params: GlobalQueryParams): GlobalQueryResult {
             };
 
             // Store in cache, evict expired entries to prevent unbounded growth
-            const cacheKey = getCacheKey(params.term, mode, params.projectFilter, params.tagFilter);
-            const now = Date.now();
-            for (const [key, entry] of queryCache) {
-                if (now - entry.timestamp >= CACHE_TTL) queryCache.delete(key);
+            if (cacheEnabled) {
+                const cacheKey = getCacheKey(params.term, mode, params.projectFilter, params.tagFilter);
+                const now = Date.now();
+                for (const [key, entry] of queryCache) {
+                    if (now - entry.timestamp >= CACHE_TTL) queryCache.delete(key);
+                }
+                queryCache.set(cacheKey, { result, timestamp: now });
             }
-            queryCache.set(cacheKey, { result, timestamp: now });
 
             return result;
         }

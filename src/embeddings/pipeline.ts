@@ -12,14 +12,9 @@ import { minimatch } from 'minimatch';
 
 const MAX_EMBED_FILE_BYTES = 25 * 1024; // 25 KB — larger files risk ONNX OOM
 
-const fileSizeCache = new Map<string, number>();
-function getFileSize(absPath: string): number {
-    const cached = fileSizeCache.get(absPath);
-    if (cached !== undefined) return cached;
+export function getFileSize(absPath: string): number {
     try {
-        const size = statSync(absPath).size;
-        fileSizeCache.set(absPath, size);
-        return size;
+        return statSync(absPath).size;
     } catch {
         return 0;
     }

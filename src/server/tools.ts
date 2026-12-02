@@ -1140,12 +1140,19 @@ export function embeddingsSummary(e: NonNullable<InitResult['embeddings']>): str
     return `${line} in ${e.durationMs}ms`;
 }
 
+/** Set by the host that runs the call, never by the MCP client: absent from every tool schema. */
+export interface ToolCallOptions {
+    /** aidex_query lists stale files instead of reindexing them. */
+    skipStaleReindex?: boolean;
+}
+
 /**
  * Handle tool calls
  */
 export async function handleToolCall(
     name: string,
-    args: Record<string, unknown>
+    args: Record<string, unknown>,
+    options: ToolCallOptions = {}
 ): Promise<{ content: Array<{ type: string; text: string }> }> {
     try {
         switch (name) {
@@ -1153,7 +1160,7 @@ export async function handleToolCall(
                 return await handleInit(args);
 
             case `${TOOL_PREFIX}query`:
-                return handleQuery(args);
+                return handleQuery(args, options);
 
             case `${TOOL_PREFIX}coverage`:
                 return handleCoverage(args);
@@ -1413,7 +1420,7 @@ function handleCoverage(args: Record<string, unknown>): { content: Array<{ type:
 /**
  * Handle query
  */
-function handleQuery(args: Record<string, unknown>): { content: Array<{ type: string; text: string }> } {
+function handleQuery(args: Record<string, unknown>, options: ToolCallOptions): { content: Array<{ type: string; text: string }> } {
     const path = args.path as string;
     const term = args.term as string;
 
@@ -1435,6 +1442,7 @@ function handleQuery(args: Record<string, unknown>): { content: Array<{ type: st
         modifiedSince: args.modified_since as string | undefined,
         modifiedBefore: args.modified_before as string | undefined,
         limit: args.limit as number | undefined,
+        skipStaleReindex: options.skipStaleReindex === true,
     });
 
     if (!result.success) {

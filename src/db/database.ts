@@ -6,6 +6,7 @@ import Database from 'better-sqlite3';
 import { readFileSync } from 'fs';
 import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
+import { busyTimeoutOptions } from './busy-timeout.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -23,6 +24,7 @@ export class AiDexDatabase {
         this.dbPath = config.dbPath;
         this.db = new Database(config.dbPath, {
             readonly: config.readonly ?? false,
+            ...busyTimeoutOptions(),
         });
 
         // Enable WAL mode and foreign keys.

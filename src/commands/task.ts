@@ -11,6 +11,7 @@ import type { TaskRow, TaskLogRow } from '../db/index.js';
 import { broadcastTaskUpdate } from '../viewer/server.js';
 import { validateIndex, noIndexError, withDatabase, normalizePath, parseDueDate } from './shared.js';
 import { GlobalDatabase, globalDbExists } from '../db/global-database.js';
+import { trackBackground } from './background-tasks.js';
 
 // ============================================================
 // Types
@@ -352,7 +353,7 @@ export function task(params: TaskParams): TaskResult {
         if (action !== 'read') {
             const taskId = params.id ?? resultRef?.task?.id;
             if (taskId != null) {
-                void notifyEmbeddingsTaskChanged(projectPath, taskId);
+                trackBackground(notifyEmbeddingsTaskChanged(projectPath, taskId));
             }
         }
     }

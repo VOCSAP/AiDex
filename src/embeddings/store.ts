@@ -20,6 +20,7 @@ import { homedir } from 'os';
 import Database from 'better-sqlite3';
 import { INDEX_DIR } from '../constants.js';
 import { normalizePath } from '../commands/shared.js';
+import { busyTimeoutOptions, currentBusyTimeout, DEFAULT_BUSY_TIMEOUT_MS } from '../db/busy-timeout.js';
 import type { EmbeddingModel } from './model-registry.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -45,14 +46,23 @@ const PROJECT_EMBEDDING_COLUMNS: Array<{ name: string; ddl: string }> = [
 
 let _db: Database.Database | null = null;
 let _vecLoaded = false;
+let _dbBusyTimeout = DEFAULT_BUSY_TIMEOUT_MS;
 
 function getDb(): Database.Database {
-    if (_db) return _db;
+    if (_db) {
+        const wanted = currentBusyTimeout();
+        if (wanted !== _dbBusyTimeout) {
+            _db.pragma(`busy_timeout = ${wanted}`);
+            _dbBusyTimeout = wanted;
+        }
+        return _db;
+    }
     const dbPath = join(homedir(), '.aidex', 'global.db');
-    const db = new Database(dbPath);
+    const db = new Database(dbPath, busyTimeoutOptions());
     db.pragma('journal_mode = WAL');
     db.pragma('foreign_keys = ON');
     _db = db;
+    _dbBusyTimeout = currentBusyTimeout();
     return db;
 }
 
@@ -288,7 +298,7 @@ export function openProjectIndexDb(projectPath: string): IndexDbHandle | null {
     // Best-effort: if the write-open fails (DB locked by a concurrent writer,
     // read-only filesystem, etc.) the read paths below are defensive.
     try {
-        const writeDb = new Database(dbPath);
+        const writeDb = new Database(dbPath, busyTimeoutOptions());
         try {
             const tableCols = (table: string) =>
                 new Set<string>(
