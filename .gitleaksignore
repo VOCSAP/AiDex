@@ -1,0 +1,5 @@
+# HMAC test vectors derived from the public test key 000102...1f (relay/tests/vectors/auth-v1.json); not secrets.
+relay/tests/vectors/auth-v1.json:generic-api-key:11
+relay/tests/vectors/auth-v1.json:generic-api-key:12
+relay/tests/vectors/auth-v1.json:generic-api-key:13
+relay/tests/vectors/auth-v1.json:generic-api-key:15

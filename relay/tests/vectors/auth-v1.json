@@ -1,0 +1,16 @@
+{
+  "_comment": "MAC vectors for protocol version 1. MAC = base64url-nopad(HMAC-SHA256(key, 'aidex-daemon-v1|<role>|<parts joined by |>')). Parts of the relay MAC: daemon_nonce, relay_nonce, sha256-b64url(CHALLENGE payload bytes), proto_min, proto_max. Parts of the daemon MAC: relay_nonce, daemon_nonce, sha256-b64url(CHALLENGE payload bytes), sha256-b64url(AUTH payload bytes), selected proto. Generated with Python hmac/hashlib, independent of the Rust code. The keys are public test keys (bytes 0x00 to 0x1f and 0x01 to 0x20), not secrets.",
+  "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+  "wrong_key_hex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+  "daemon_nonce": "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8",
+  "relay_nonce": "QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl8",
+  "instance": "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc",
+  "challenge_b64": "eyJwcm90b19taW4iOjEsInByb3RvX21heCI6MSwiZGFlbW9uX25vbmNlIjoiSUNFaUl5UWxKaWNvS1NvckxDMHVMekF4TWpNME5UWTNPRGs2T3p3OVBqOCIsImluc3RhbmNlIjoiQndjSEJ3Y0hCd2NIQndjSEJ3Y0hCd2NIQndjSEJ3Y0hCd2NIQndjSEJ3YyJ9",
+  "challenge_hash": "eRW_Eq0ivzlyv2LkTSy0Gq0H4RoPYFtxKd_L-DqcFXc",
+  "relay_mac": "r6WgY8nH5XdyWDijDDnRBHRqtaDGdQpcEukViZhXqEA",
+  "relay_mac_wrong_key": "9ekZvg-4K-yNSG1sBZciyCk47ly09LfT8hCFw33dhig",
+  "auth_b64": "eyJwcm90b19taW4iOjEsInByb3RvX21heCI6MSwicmVsYXlfbm9uY2UiOiJRRUZDUTBSRlJrZElTVXBMVEUxT1QxQlJVbE5VVlZaWFdGbGFXMXhkWGw4IiwibWFjIjoicjZXZ1k4bkg1WGR5V0RpakREblJCSFJxdGFER2RRcGNFdWtWaVpoWHFFQSJ9",
+  "auth_hash": "wtv4eGzAjoCLFyzb_5dT2I4ZzTHyZ-_NOqoNFwUrZck",
+  "daemon_mac": "_-WZwWMAprwZIP-k85hWT_tMmMNx9XnvVMVr_VjPWJs",
+  "daemon_mac_wrong_key": "SdTjbIPolvsC6dgeFlcX9NqhXdWU6ioyP77yZjUEGqg"
+}
