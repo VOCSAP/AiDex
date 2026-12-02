@@ -36,7 +36,7 @@ Format: silent GIF (or MP4 + ASCIINEMA fallback). Reusable for README, Reddit, d
 | 3-7s | Type into terminal | `grep -r "cache the model" .` | Set up the failure case |
 | 7-10s | Hit enter, results scroll | (empty / no useful matches — pick a term where grep returns nothing or noise) | Show grep blind spot |
 | 10-12s | Cut to second pane | `aidex_search "how do we cache the embedding model"` | Same intent, natural language |
-| 12-16s | Results appear | Shows: `getQueryEmbedder` in `embeddings/pipeline.ts:312` with snippet | The "aha" moment |
+| 12-16s | Results appear | Shows: `getEmbedder` in `embeddings/pipeline.ts:312` with snippet | The "aha" moment |
 | 16-20s | Highlight: distance score, file:line, snippet | (zoom on one result card) | Trust signal — exact location |
 | 20-28s | Second query: German | `aidex_search "wie speichern wir den index lokal"` | Show LLM-translation |
 | 28-32s | Result: SQLite database setup code | (English code found from German query) | Multilingual proof |

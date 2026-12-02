@@ -68,3 +68,22 @@ export async function createEmbedder(model: EmbeddingModel): Promise<Embedder> {
 
     return new TransformersEmbedder(model, pipe);
 }
+
+const embedders = new Map<string, Promise<Embedder>>();
+
+/**
+ * One resident embedder per model id, shared by indexing and query search.
+ * The in-flight Promise is stored, so concurrent callers share one load; a
+ * rejected load is dropped so the next call retries.
+ */
+export function getEmbedder(model: EmbeddingModel): Promise<Embedder> {
+    let pending = embedders.get(model.id);
+    if (!pending) {
+        pending = createEmbedder(model);
+        embedders.set(model.id, pending);
+        pending.catch(() => {
+            if (embedders.get(model.id) === pending) embedders.delete(model.id);
+        });
+    }
+    return pending;
+}

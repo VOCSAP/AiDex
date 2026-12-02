@@ -130,7 +130,7 @@ aidex_task({ path: ".", action: "create", title: "Fix edge case in parser", prio
 | Mode | What it does | When to use |
 |------|--------------|-------------|
 | `exact` | Identifier match (same as `aidex_query`) | You know the name. `PlayerHealth` → 3 hits |
-| `semantic` | Vector KNN over embedded code+docs+workspace | You know the *concept*. "how do we cache the model" → finds `getQueryEmbedder` |
+| `semantic` | Vector KNN over embedded code+docs+workspace | You know the *concept*. "how do we cache the model" → finds `getEmbedder` |
 | `hybrid` (default) | RRF fusion of both | Mixed queries. Robust by default |
 
 ### What gets embedded
