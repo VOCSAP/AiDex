@@ -216,6 +216,11 @@ Chacune a ete fermee par une mesure, pas par une opinion.
   compte varie d'un run a l'autre parce que jest tire l'ordre des fichiers de son cache
   de timings, ce qui donne l'illusion d'un defaut non deterministe dans le code. Ce piege
   a coute trois rapports de diagnostic dont deux avec une cause racine fausse.
+  Le mode parallele ne suffit pas : avec plus de fichiers que de workers, jest reutilise
+  un worker et le piege revient ; `jest.config.js` impose donc
+  `workerIdleMemoryLimit: '1KB'` (un processus par fichier), verifie par
+  `tests/guards/no-single-worker.globalSetup.js` (carte `e891ff6c`) : ne pas le
+  surcharger en ligne de commande.
 - **Un mauvais binaire `node` casse l'ABI de `better-sqlite3`** et fait echouer toute la
   suite en bloc, avec une cause qui n'a rien a voir. Binaire a utiliser sur le poste
   courant : `.claude/CLAUDE.local.md`.

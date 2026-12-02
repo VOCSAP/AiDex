@@ -63,4 +63,20 @@ export default async function noSingleWorkerGuard(globalConfig) {
             '--runInBand / -i or --maxWorkers=1 / -w 1.'
         );
     }
+    // Parallel mode alone is not enough: with more test files than workers,
+    // jest-worker reuses a process for a second file and the same dead-tree
+    // defect returns (card e891ff6c). jest-worker reads a limit in (0, 1] as
+    // a fraction of total RAM, so only an absolute byte count above 1 recycles
+    // a worker after each file.
+    const { workerIdleMemoryLimit } = globalConfig;
+    if (!(typeof workerIdleMemoryLimit === 'number' && workerIdleMemoryLimit > 1 && workerIdleMemoryLimit <= 1_000_000)) {
+        throw new Error(
+            `AiDex test suite needs one worker process per test file (workerIdleMemoryLimit=${workerIdleMemoryLimit}).\n` +
+            'CAUSE: a worker reused for a second file that indexes gets tree-sitter ' +
+            'trees with an undefined rootNode, and init() returns an empty index ' +
+            '(see roadmap card e891ff6c).\n' +
+            "FIX: keep workerIdleMemoryLimit: '1KB' in jest.config.js and do not " +
+            'override it on the command line.'
+        );
+    }
 }
