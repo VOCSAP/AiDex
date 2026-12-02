@@ -52,7 +52,7 @@ L'absence d'état de session dans le protocole rend un second daemon correct et 
 - Positives : coût mémoire fixe plus un relais par session ; un modèle résident par identifiant ; un appel long ne gèle que son worker.
 - Négatives : un crash du daemon coupe toutes les sessions le temps d'une relance ; un binaire Rust à construire ; une clé et des fichiers d'état à exploiter ; une écriture sur un projet attend la fin de l'embedding de la précédente.
 - Limite connue : les clés LLM lues dans l'environnement sont celles de la session qui a lancé le daemon ; `~/.aidex/llm.json` fait foi.
-- Hors `src/daemon/` : `applyToolFilter` prend sa valeur en paramètre ; `query()` reçoit un drapeau interne ; `update` et `remove` enregistrent leur tâche de fond ; ouverture de base à délai réglable ; deux correctifs de cache ; le script de build écrit un identifiant.
+- Hors `src/daemon/` : `applyToolFilter` prend sa valeur en paramètre ; `query()` reçoit un drapeau interne ; les quatre sites qui lancent un embedding sans l'attendre (`update`, `remove`, `note`, `task`) enregistrent leur tâche de fond ; ouverture de base à délai réglable ; deux correctifs de cache ; le script de build écrit un identifiant.
 
 ## Non vérifié
 

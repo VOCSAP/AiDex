@@ -35,13 +35,13 @@ Conséquence pour l'instance unique : **un second daemon reste correct mais dég
 
 | État | Où | Traitement dans le daemon |
 |---|---|---|
-| Répertoire courant : un chemin relatif est résolu contre `process.cwd()` | `src/commands/init.ts:490`, `src/commands/session.ts:288`, `src/commands/coverage.ts:131` (DÉDUIT) | Le routeur rend absolu, contre le `cwd` du `HELLO`, tout argument déclaré « relatif au cwd » (§5.1). Sans cela `aidex_init path:"."` indexerait `~/.aidex`. |
+| Répertoire courant : un chemin relatif passe par `resolve()`, qui le complète par le cwd du processus sans le nommer (aucun `process.cwd()` à chercher dans ces fichiers) | `src/commands/init.ts:490`, `src/commands/session.ts:288`, `src/commands/coverage.ts:131` (DÉDUIT) | Le routeur rend absolu, contre le `cwd` du `HELLO`, tout argument déclaré « relatif au cwd » (§5.1). Sans cela `aidex_init path:"."` indexerait `~/.aidex`. |
 | `AIDEX_TOOLS_DISABLE` | `src/server/tools.ts:68` | Transmis par session (§4.4). |
 | Autres variables, dont les clés LLM | `src/commands/init.ts:462`, `src/llm/config.ts:69-76,138-148` | Globales au daemon (§4.4) ; pour les clés LLM, `~/.aidex/llm.json` fait foi (§12, Q5). |
 | Cache de requête globale, 5 min, vidé par `invalidateGlobalCache()` dans l'isolat courant seulement | `src/commands/global/global-query.ts:62-77`, appelé en `update.ts:310` et `init.ts:770` | Désactivé dans le daemon : `noCache` forcé (`global-query.ts:89`). Une diffusion entre isolats est écartée : `global_query` fait partie des 11 outils qui totalisent 5 appels (CLAUDE.md), et les écritures faites par les hooks, hors serveur, n'ont jamais vidé ce cache. |
 | `fileSizeCache`, jamais vidé | `src/embeddings/pipeline.ts:15-22` | Portée ramenée à un appel d'indexation. Sinon une taille périmée décide pour toujours si un fichier est embarqué. Défaut déjà présent en mode direct, à l'échelle d'une session. |
 | `_upgradeAttempted`, posé avant le chargement et jamais remis | `src/llm/index.ts:158-163` | Remis à faux si le chargement échoue. Sinon un échec unique laisse le LLM en repli jusqu'à l'arrêt du daemon. |
-| Cache d'embedder à un emplacement | `src/embeddings/search.ts:55-63` | Table par modèle (§5.4). |
+| Table `modelId` vers `Embedder`, une par isolat (`getEmbedder`, livrée par le commit `1898e78`) | `src/embeddings/embedder.ts:72-89` | Dans le daemon elle tient des embedders distants (§5.4). `createEmbedder` n'a qu'un appelant, `getEmbedder` (`embedder.ts:82`). MESURÉ : `Grep 'createEmbedder\(' src/`, 2 lignes, la définition et cet appel. |
 | Connexion `global.db` | `src/embeddings/store.ts:46-47` | Une par isolat, fermée à l'arrêt. |
 | Viewer, Log Hub | `src/viewer/server.ts:35-45`, `src/loghub/log-server.ts:36-46` | Worker hôte unique (§5.5). |
 | Serveur de progression, port 3334, utilisé par `global_init` seulement | `src/viewer/progress.ts:16`, `src/commands/global/global-init.ts:238` | `global_init` exclusif (§5.1). |
@@ -55,7 +55,9 @@ La carte `749334ac` refait cet inventaire sur tout `src/` avant le code : la lis
 | Le transport stdio est créé en un seul endroit, `src/server/mcp-server.ts:39-45` ; `handleToolCall(name, args)` ne reçoit rien du client. | DÉDUIT |
 | `aidex_query` est synchrone et réindexe jusqu'à 3 fichiers périmés (`src/commands/query.ts:129-160`) ; `update()` rend `success: false` sur erreur au lieu de lever (`src/commands/update.ts:324-334`), donc les trois tentatives s'enchaînent. | DÉDUIT |
 | `init` écrit tous les fichiers dans une seule transaction (`src/commands/init.ts:610-636`). | DÉDUIT |
-| `update` et `remove` lancent la mise à jour des embeddings sans l'attendre (`src/commands/update.ts:312-313,383-384`). | DÉDUIT |
+| Quatre sites lancent une mise à jour d'embeddings sans l'attendre : `src/commands/update.ts:313` et `:384`, `src/commands/note.ts:186`, `src/commands/task.ts:355`. | MESURÉ : `Grep '^\s*void \w+' src/`, 4 lignes hors `viewer/server.ts:3024` (code de page) |
+| `query()` appelle `update()` et `remove()` (`src/commands/query.ts:147-149`) : une lecture peut donc lancer une tâche de fond. | DÉDUIT |
+| 20 ouvertures `new Database(` dans `src/`, dans 9 fichiers. | MESURÉ : `Grep 'new Database\(' src/`, 20 lignes |
 | Tout modèle passe par `createEmbedder` et l'interface `Embedder` à deux méthodes (`src/embeddings/embedder.ts:13-19,50`). | DÉDUIT |
 | L'indexation d'embeddings en lot tourne dans un processus enfant (`src/commands/init.ts:39-56`). | DÉDUIT |
 | Le rerank LLM passe par `await fetch` (`src/llm/reranker.ts:95`). | DÉDUIT |
@@ -66,6 +68,7 @@ La carte `749334ac` refait cet inventaire sur tout `src/` avant le code : la lis
 Mesures reprises des cartes `fee5dabb`, `36a1d0a2` et `613186f9` :
 
 - tree-sitter, better-sqlite3 (WAL) et onnxruntime fonctionnent dans des `worker_threads`. Un worker coûte environ 23 Mo RSS pour le premier, 80 Mo à quatre.
+- RAPPORTÉ par le developer de `749334ac`, avec le vrai `build/server/tools.js` chargé : créer un worker prend 0,2 à 0,26 s ; RSS 39 Mo sans worker, 79 Mo avec un, 81 Mo avec quatre.
 - `busy_timeout` effectif 5000 ms ; un second écrivain échoue après environ 5,5 s ; un lecteur n'est jamais bloqué.
 - `aidex_query` p50 3,7 à 9 ms ; réindexation à la volée 60 à 400 ms ; `aidex_search` 220 ms de CPU ONNX plus environ 4,1 s de rerank.
 - Un modèle `jina-code` en régime de requête : 331 à 367 Mo WS ; après un lot de 14 textes, environ 745 Mo WS qui ne redescendent pas ; rechargement 0,4 à 0,6 s.
@@ -148,8 +151,28 @@ Codes d'`ERROR` : `proto_mismatch`, `hello_invalid`, `session_limit`, `shutting_
 
 Un client non authentifié obtiendrait la lecture et l'écriture de tous les index, et `aidex_screenshot`. Un faux daemon pourrait renvoyer des résultats d'outil forgés dans le contexte d'un agent. Les deux sens sont donc prouvés ; le relais n'envoie `HELLO` qu'après le MAC du daemon ; les MAC couvrent la transcription.
 
+**Formule des MAC**, telle que le relais l'implémente (`relay/src/auth.rs:22-91`, DÉDUIT) :
+
+```
+mac(role, parts) = base64url_sans_padding(
+    HMAC-SHA256(clé, "aidex-daemon-v1|" + role + "|" + parts.join("|")) )
+h(x) = base64url_sans_padding( SHA-256(x) )
+
+AUTH.mac    = mac("relay",  [daemon_nonce, relay_nonce, h(CHALLENGE), proto_min, proto_max])
+AUTH_OK.mac = mac("daemon", [relay_nonce, daemon_nonce, h(CHALLENGE), h(AUTH), proto])
+```
+
+- `clé` : les 32 octets obtenus en décodant les 64 caractères hexadécimaux du fichier de clé, jamais les 64 caractères eux-mêmes (`auth.rs:174-180`).
+- Nonces : 32 octets aléatoires, transmis en base64url sans padding ; ils entrent dans le message signé sous leur forme texte.
+- `proto_min`, `proto_max`, `proto` : en décimal.
+- `h(CHALLENGE)` et `h(AUTH)` portent sur les octets exacts de la charge reçue, MAC compris pour `AUTH`. **Le daemon garde donc les octets bruts de `CHALLENGE` tel qu'il l'a émis et de `AUTH` tel qu'il l'a reçu** ; il ne les resérialise jamais avant de les hacher. Même contrainte côté relais.
+- Vérification en temps constant des deux côtés.
+
+Un fichier de vecteurs partagé fait foi pour les deux implémentations : `relay/tests/vectors/auth-v1.json` (clé, nonces, charges brutes, MAC attendus). Le test Rust et le test Node le lisent tous les deux ; une divergence entre les implémentations se voit là, pas en intégration.
+
 **La clé.**
 
+- Format du fichier : 64 caractères hexadécimaux, soit 32 octets.
 - Seul le relais la crée : fichier temporaire au nom aléatoire puis lien dur vers le nom final, qui échoue si la cible existe ; le perdant d'une course relit la clé du gagnant.
 - Windows : `CreateFileW` avec un descripteur de sécurité protégé, avant le premier octet.
 - **Node n'a pas d'API d'ACL.** Sous Windows le daemon ne peut donc pas auditer la DACL : le relais est le seul gardien, il la vérifie et la répare à chaque ouverture, avant de lire la clé. Sous POSIX le daemon vérifie le mode (`0600`) par `fs.stat` et refuse de démarrer sinon. Résidu accepté : un daemon lancé à la main sous Windows fait confiance à la DACL en place. Écarté : faire lire la DACL au daemon par `icacls`, sortie localisée et fragile.
@@ -214,7 +237,9 @@ Une seule table, totale, vérifiée par un test contre `declaredTools()`. Elle p
 
 Le classement de `tasks`, `scan`, `status`, `session` et `global_guideline` est SUPPOSÉ d'après leur nom ; la carte `749334ac` relit chaque handler.
 
-**Arguments relatifs au cwd.** Avant de transmettre un appel, le routeur rend absolus, contre le `cwd` du `HELLO`, les arguments que la table déclare : `path` pour tous les outils de projet, `target` pour `coverage`, `save_path` pour `screenshot`. Un chemin de fichier relatif au projet (`file`) n'est pas touché. Les handlers ne voient plus jamais un chemin que `process.cwd()` devrait compléter.
+`scan` est classé `read` par son nom, mais c'est un parcours de disque de durée non bornée : candidat à la voie `long`, à mesurer au lot 4 avant de le déplacer.
+
+**Arguments relatifs au cwd.** Avant de transmettre un appel, le routeur rend absolus, contre le `cwd` du `HELLO`, les arguments de chemin. **La liste est dérivée des schémas déclarés, pas écrite à la main** : tout outil dont le schéma expose `path` (RAPPORTÉ : 26 des 33 outils), plus `target` de `coverage` et `save_path` de `screenshot`. Un outil ajouté par un merge upstream avec un `path` est donc couvert sans que personne y pense. Un chemin de fichier relatif au projet (`file`) n'est pas touché. Les handlers ne reçoivent plus jamais un chemin que `resolve()` compléterait par le cwd du daemon.
 
 **Clé de projet.** Chemin résolu, mis en minuscules sous Windows, comme `normalizeProjectPath` (`src/viewer/server.ts:57-60`). Résidu : une jonction ou un lien donne deux clés pour une base ; SQLite arbitre.
 
@@ -223,9 +248,11 @@ Le classement de `tasks`, `scan`, `status`, `session` et `global_guideline` est 
 **DÉCISION : file d'écriture par projet dans le routeur, délais d'attente SQLite courts dans le daemon, et suivi des tâches de fond.**
 
 1. **File.** Deux outils `write` ou `long` sur le même projet ne tournent jamais ensemble dans le daemon. Deux projets ne s'attendent pas.
-2. **Tâches de fond.** `update` et `remove` lancent la mise à jour des embeddings sans l'attendre. Le worker enregistre ces promesses (un registre que le serveur direct ignore). Le résultat de l'appel part tout de suite ; la voie d'écriture du projet n'est rendue que quand le registre du worker est vide pour cet appel, et un worker n'est jamais recyclé ni arrêté avec une tâche de fond en cours. Sans cela un recyclage tuerait l'écriture en silence, et deux `update` du même fichier écriraient leurs embeddings dans le désordre. Coût : une écriture suivante sur le même projet attend la fin de l'embedding ; les lectures n'attendent jamais.
+2. **Tâches de fond.** Quatre sites lancent une mise à jour d'embeddings sans l'attendre : `update` et `remove` (`update.ts:313,384`), `note` (`note.ts:186`), `task` (`task.ts:355`). Comme `query()` appelle `update()` et `remove()`, une tâche de fond peut naître dans la voie `read` aussi. **La règle « pas de recyclage ni d'arrêt avec une tâche de fond en cours » vaut donc pour tous les workers, quelle que soit la voie.** Une tâche née d'une `aidex_query` ne tient aucune voie d'écriture : son embedding peut croiser celui d'un `update` du même fichier, et le dernier écrit l'emporte. Résidu accepté, l'embedding étant déjà « au mieux » dans le code (`update.ts:23-25`). Le worker enregistre ces promesses (un registre que le serveur direct ignore). Le résultat de l'appel part tout de suite ; la voie d'écriture du projet n'est rendue que quand le registre du worker est vide pour cet appel, et un worker n'est jamais recyclé ni arrêté avec une tâche de fond en cours. Sans cela un recyclage tuerait l'écriture en silence, et deux `update` du même fichier écriraient leurs embeddings dans le désordre. Coût : une écriture suivante sur le même projet attend la fin de l'embedding ; les lectures n'attendent jamais.
 3. **`aidex_query`** reste en voie `read`. Quand la voie d'écriture du projet est occupée, le routeur lui passe un drapeau interne (`skipStaleReindex`, absent du schéma MCP) : elle rend son résultat avec `staleFiles`, forme que `QueryResult` porte déjà.
 4. **Écrivains hors du daemon.** Une CLI, un hook, un serveur de repli ou un second daemon écrivent sans passer par la file, et `init` tient une transaction unique. Avec le `busy_timeout` de 5 s, une `aidex_query` bloquerait son worker jusqu'à 3 fois 5 s (DÉDUIT, §2.3), et le drapeau du point 3 ne voit pas ces écrivains. Dans le daemon, le délai est donc ramené à 250 ms pour la réindexation à la volée et à 1 s pour les outils `write`. À l'échéance : `aidex_query` rend son résultat avec `staleFiles`, un outil `write` rend l'erreur de verrou actuelle. Les valeurs 250 ms et 1 s sont SUPPOSÉES, à régler sur la mesure d'attente du §5.3.
+
+   Périmètre du réglage : sur les 20 ouvertures de base du code, le lot 1 règle celles de l'index de projet (`src/db/database.ts:24`), de `global.db` (`src/db/global-database.ts:87`) et du store d'embeddings (`src/embeddings/store.ts:52,291`). Les ouvertures de `settings` et du viewer gardent 5 s : elles tournent dans le worker hôte, hors du pool court. Le réglage se fait par module, donc par isolat : il n'est juste que pour un worker qui traite un appel à la fois. Le worker de recherche, qui en traite plusieurs, garde un seul délai pour tous ses appels.
 
 Écarté : affinité projet vers worker ; s'en remettre au `busy_timeout` de 5 s.
 
@@ -233,7 +260,8 @@ Le classement de `tasks`, `scan`, `status`, `session` et `global_guideline` est 
 
 **DÉCISION : pool court de 1 à N workers, N = 4 par défaut (`AIDEX_DAEMON_WORKERS`, 1 à 16), créés à la demande, ramenés à 1 après 60 s d'inactivité et sans tâche de fond.**
 
-- Mémoire à N = 4 : 80 Mo RSS (MESURÉ, `fee5dabb`).
+- Mémoire à N = 4 : 80 Mo RSS (MESURÉ, `fee5dabb`) ; 81 Mo avec le vrai module d'outils (RAPPORTÉ, §2.3). Le premier worker porte presque tout le coût, les suivants 1 à 2 Mo.
+- Créer un worker prend 0,2 à 0,26 s (RAPPORTÉ), soit plus de vingt fois un appel court. **Un worker est donc créé au démarrage du daemon, avant le premier appel ; les suivants le sont sous charge**, quand un appel trouve tous les workers occupés. Le plancher du pool reste 1 : le dernier worker n'est jamais retiré.
 - Pire appel de la voie courte : 3 réindexations de 250 ms au plus face à un écrivain externe, 400 ms sinon. Un cinquième appel simultané attend donc moins d'une seconde au pire (DÉDUIT).
 - La demande réelle de concurrence n'est pas mesurée. Le daemon compte les attentes en file et les rend dans `daemon status` : N se recalibre sur ce compteur.
 
@@ -241,7 +269,7 @@ Le classement de `tasks`, `scan`, `status`, `session` et `global_guideline` est 
 
 **DÉCISION : un worker par modèle, pas une table de modèles dans un seul worker.** La mémoire ne se rend qu'en terminant le fil (MESURÉ, `613186f9`).
 
-**DÉCISION : la couture est `createEmbedder`.** Dans tout worker du daemon, `createEmbedder(model)` rend un `Embedder` distant qui envoie les textes au worker du modèle par `MessagePort`. Aucun autre isolat ne charge de modèle ; `pipeline.ts` et `search.ts` restent inchangés ; une recherche sur des projets de modèles différents fonctionne sans cas particulier. Les deux caches à un emplacement deviennent une table `modelId` vers `Embedder`.
+**DÉCISION : la couture est `createEmbedder`.** Dans tout worker du daemon, `createEmbedder(model)` rend un `Embedder` distant qui envoie les textes au worker du modèle par `MessagePort`. Aucun autre isolat ne charge de modèle ; `pipeline.ts` et `search.ts` restent inchangés ; une recherche sur des projets de modèles différents fonctionne sans cas particulier. La table `modelId` vers `Embedder` existe déjà (`getEmbedder`, commit `1898e78`) et `createEmbedder` n'a qu'un appelant : la couture tient en un point.
 
 **Worker de recherche.** `aidex_search` s'y exécute, sans modèle, 8 en vol au plus : une recherche n'attend jamais le rerank d'une autre.
 
@@ -314,6 +342,8 @@ Après `npm run build`, un daemon vivant garde l'ancien code, mais tout import p
 
 Résidu accepté : pendant l'écriture des fichiers par `tsc`, avant le nouvel identifiant, un import tardif peut charger un fichier neuf. Les serveurs directs ont ce défaut aujourd'hui.
 
+Limite acceptée par le team-lead : seul `npm run build` écrit l'identifiant. `npm run watch`, `npm run dev` et un `tsc` lancé à la main réécrivent `build/` sans le changer (`package.json`, scripts `watch` et `dev`) : le daemon ne se sait alors pas périmé et sert un code mélangé. Après l'un de ces trois chemins, `aidex daemon restart` est à lancer à la main.
+
 **Coexistence (défendue par le challenger, écartée par l'opérateur, §12, Q2).** L'ancien daemon servirait ses sessions jusqu'à leur fermeture, sans jamais en couper une. L'argument est juste sur un point : un second daemon est correct. Il est rejeté comme comportement par défaut pour trois raisons. L'ancien daemon devrait continuer à créer des workers, donc à charger du code neuf sous un fil principal ancien, ce que l'identifiant de build sert à empêcher. Les sessions du poste vivent des jours : chaque build laisserait un daemon et ses modèles en mémoire. Et la séquence retenue ne perd rien de ce que la coexistence protège, puisqu'elle ne coupe aucun appel en vol.
 
 Deux clones d'AiDex : un daemon par racine.
@@ -360,7 +390,7 @@ Mesure finale, même instrument avant et après : carte `50a8be3a`.
 
 0. `32fa4620`, Log Hub : prérequis.
 1. `749334ac`, daemon Node : inventaire des états de processus (§2.2), `src/daemon/`, protocole, routeur, voies, registre des tâches de fond, délais SQLite, `daemon run|status|stop|restart`, `build-id`. Testable par un faux relais en Node.
-2. `613186f9`, embeddings, en deux temps : d'abord la table `modelId` vers `Embedder` et la portée de `fileSizeCache`, hors daemon ; ensuite l'`Embedder` distant et les workers de modèle.
+2. `613186f9`, embeddings, en deux temps : la table `modelId` vers `Embedder` est livrée (commit `1898e78`) ; restent la portée de `fileSizeCache`, hors daemon, puis l'`Embedder` distant et les workers de modèle.
 3. `f161cce3`, relais Rust : crate `relay/`, clé et DACL, table d'ouverture du §4.1, lancement, repli, rejeu. Les modules `auth`, `winacl`, `spawn` et `frame` de Koryphaios sont une base mesurée sous Windows.
 4. `50a8be3a`, migration : `aidex setup` écrit la forme relais quand le binaire existe, mesure finale.
 
