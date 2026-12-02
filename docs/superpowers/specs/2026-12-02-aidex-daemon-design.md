@@ -193,7 +193,10 @@ Un fichier de vecteurs partagé fait foi pour les deux implémentations : `relay
 - Format du fichier : 64 caractères hexadécimaux, soit 32 octets.
 - Seul le relais la crée : fichier temporaire au nom aléatoire puis lien dur vers le nom final, qui échoue si la cible existe ; le perdant d'une course relit la clé du gagnant.
 - Windows : `CreateFileW` avec un descripteur de sécurité protégé, avant le premier octet.
-- **Node n'a pas d'API d'ACL.** Sous Windows le daemon ne peut donc pas auditer la DACL : le relais est le seul gardien, il la vérifie et la répare à chaque ouverture, avant de lire la clé. Sous POSIX le daemon vérifie le mode (`0600`) par `fs.stat` et refuse de démarrer sinon. Résidu accepté : un daemon lancé à la main sous Windows fait confiance à la DACL en place. Écarté : faire lire la DACL au daemon par `icacls`, sortie localisée et fragile.
+- **Node n'a pas d'API d'ACL.** Sous Windows le daemon ne peut donc pas auditer la DACL : le relais est le seul gardien, il la vérifie à chaque ouverture, avant de lire la clé. Sous POSIX le daemon vérifie le mode (`0600`) par `fs.stat` et refuse de démarrer sinon. Résidu accepté : un daemon lancé à la main sous Windows fait confiance à la DACL en place. Écarté : faire lire la DACL au daemon par `icacls`, sortie localisée et fragile.
+- **Une clé exposée n'est pas réparée, elle est régénérée.** Si le relais trouve une DACL ouverte, un mode trop large, ou un propriétaire qui n'est pas l'utilisateur courant (Windows comme unix), il écrit une clé neuve, protégée dès sa création. Raison : une clé qu'un autre compte a pu lire est compromise pour tout le passé, et resserrer les droits ne retire rien à qui l'a déjà lue ni à qui tient déjà un handle ouvert. Le relais relit la clé sur disque à chaque ouverture, jamais depuis sa mémoire.
+- Conséquence d'une régénération : le daemon en place garde l'ancienne clé et refuse le nouveau MAC. Le relais part en course de lancement et un daemon neuf réécrit le fichier d'état. L'ancien daemon est de trop une fois : il se retire seul selon la règle du daemon en trop (§6.1), au plus tard à l'inactivité.
+- SUPPOSÉ, à vérifier dans le relais : deux relais qui régénèrent en même temps ne doivent pas laisser deux clés en circulation. Le remplacement se fait par renommage atomique ; le perdant relit la clé du gagnant avant de s'authentifier.
 - Connexions non authentifiées : 16 au plus, 9 s au plus.
 
 Menace couverte : un autre compte OS, un conteneur qui joint le loopback de l'hôte. Non couverte, par construction : un processus du même utilisateur.
@@ -234,8 +237,9 @@ Tranché par l'opérateur : pas de scellement en version 1 (§12, Q1).
 
 - **Appel en vol à la coupure** : erreur JSON-RPC `-32603`, « aidex daemon connection lost; this call may or may not have been executed ». Jamais rejoué par le relais : `note` et `task` ne sont pas idempotents. La reprise garde donc la session, pas l'appel.
 - **Appel pas encore transmis** : mis en file, 64 requêtes ou notifications au plus et 15 s au plus, puis transmis une fois. Au-delà : erreur `-32603`, « aidex daemon unreachable: this call was NOT executed, retry » ; une notification est abandonnée et journalisée. Une erreur coûte un tour d'inférence ; un appel non transmis peut attendre sans risque.
-- **Appel dont l'écriture sur le socket a échoué** : remis en tête de file, pas déclaré perdu. C'est juste à trois conditions, toutes normatives :
-  1. le relais écrit chaque trame par un seul `write_all` sur le socket, sans tampon intermédiaire (`relay/src/frame.rs:26-31`, DÉDUIT) : une erreur signifie alors que la trame n'a pas été remise entière au noyau ;
+- **Ligne stdin plus grande que la taille maximale de trame** (16 Mio) : erreur JSON-RPC immédiate pour cet appel seul. La connexion et les appels en vol ne sont pas touchés, et l'appel n'entre jamais dans la file.
+- **Appel dont l'écriture sur le socket a échoué** : remis en tête de file **seulement si aucun octet de la trame n'a été écrit**. Si un octet au moins est parti, l'appel est traité comme un appel en vol : erreur « may or may not have been executed ». Raison : après une écriture partielle ou un délai dépassé, l'état du socket n'est pas connu avec certitude, et un appel non idempotent ne se rejoue pas sur un doute. Trois conditions, toutes normatives :
+  1. le relais écrit chaque trame directement sur le socket, sans tampon intermédiaire, et sait combien d'octets de la trame sont partis avant l'erreur ;
   2. le relais ferme la connexion après toute erreur d'écriture et ne la réutilise jamais : la suite du flux serait décalée ;
   3. le daemon n'exécute une trame qu'une fois reçue entière (`src/daemon/protocol.ts:78`, DÉDUIT), et jette sans l'exécuter une trame incomplète restée en tampon à la fermeture de la connexion. Il ne tente jamais de resynchroniser un flux.
 
@@ -334,7 +338,7 @@ Le port 3334 n'appartient pas à cette voie : c'est le serveur de progression de
 
 1. Le relais vérifie ou crée la clé.
 2. Il suit la table du §4.1.
-3. Course de lancement : création exclusive de `~/.aidex/daemon/<racine8>.launch`, qui contient le PID du relais gagnant. Le gagnant lance `<node> <entry> daemon run`, détaché, sans fenêtre, cwd `~/.aidex`, stdin nul, stdout et stderr ajoutés à `~/.aidex/daemon/daemon.out.log`, `CREATE_BREAKAWAY_FROM_JOB` (retiré et journalisé si refusé). Il garde le verrou jusqu'à l'ouverture de sa session, puis le supprime. Les perdants relisent le fichier d'état après 200 à 800 ms. Verrou périmé après 15 s ou PID mort.
+3. Course de lancement : création exclusive de `~/.aidex/daemon/<racine8>.launch`, qui contient le PID du relais gagnant. Le gagnant lance `<node> <entry> daemon run`, détaché, sans fenêtre, cwd `~/.aidex`, stdin nul, stdout et stderr ajoutés à `~/.aidex/daemon/daemon.out.log`, `CREATE_BREAKAWAY_FROM_JOB` (retiré et journalisé si refusé). **Le daemon n'hérite d'aucun handle standard du relais** : sinon il garderait ouverts, toute sa vie, les tubes de la session qui l'a lancé. Il garde le verrou jusqu'à l'ouverture de sa session, puis le supprime. Les perdants relisent le fichier d'état après 200 à 800 ms. Verrou périmé après 15 s ou PID mort.
 
    Le gagnant surveille le processus lancé. S'il sort avant de s'être publié, le relais le journalise, libère le verrou et relance après 100 ms doublés jusqu'à 5 s. **Exception : code de sortie 3**, par lequel le daemon dit que ses addons natifs ne se chargent pas (mauvaise version de Node). Le relais ne relance pas, écrit la cause sur stderr et passe tout de suite au repli.
 4. Le relais ne lit aucun octet de stdin avant `WELCOME`.
@@ -348,7 +352,7 @@ Le port 3334 n'appartient pas à cette voie : c'est le serveur de progression de
 
 Écarté : lire dans `build/` le Node qui a compilé le TypeScript. Ce n'est pas forcément celui pour lequel `npm install` a compilé les addons, et le mode direct ne le ferait pas.
 
-**Environnement du daemon** : celui du relais, moins `AIDEX_TOOLS_DISABLE` et toute variable `CLAUDE_CODE_*` (comparaison insensible à la casse sous Windows). Le daemon n'écrit que des diagnostics sur stdout.
+**Environnement du daemon** : celui du relais, moins `AIDEX_TOOLS_DISABLE`, `NODE_OPTIONS` et toute variable `CLAUDE_CODE_*` (comparaison insensible à la casse sous Windows). `NODE_OPTIONS` est retiré parce que la première session figerait ses options, un `--inspect` par exemple, pour tout le daemon. Le daemon n'écrit que des diagnostics sur stdout.
 
 **Daemon en trop.** Chaque daemon relit le fichier d'état 2 s après son `listen`, puis toutes les 30 s. S'il n'y figure plus, il ferme son écoute, ne touche pas au fichier, et sort quand sa dernière session se ferme. Entre-temps il sert ses sessions, correct mais dégradé (§2.1).
 
@@ -478,7 +482,7 @@ Quatre points laissés ouverts par la spec, tranchés après lecture de `relay/P
 | A. Daemon muet et fenêtre de 10 s | Au démarrage : repli à 10 s, aucun arrêt de PID. Les 30 s ne valent qu'aux reconnexions. | Arrêter un daemon coupe toutes les sessions ; 10 s ne prouvent pas un blocage. Résidu couvert par `aidex daemon stop`. | §4.1, §6.2, §6.3 |
 | B. `code_root` du `HELLO` | Chemin canonique du dossier `build`, la chaîne hachée pour `<racine8>`. | Une seule règle d'écriture pour les deux usages ; la racine du dépôt n'existe pas pour une installation npm. | §4.1, §4.4 |
 | C. Point d'entrée et Node | `--entry` sinon déduction ; `--node`, `AIDEX_NODE`, puis `node` du PATH, inchangé. `aidex setup` écrit toujours les deux ; le daemon vérifie ses addons avant de se publier et sort avec le code 3 sinon. | Garder l'usage sans configuration, et rendre l'échec immédiat et lisible là où le PATH est faux. | §6.1 |
-| D. Écriture échouée | Remise en file, sous trois conditions normatives. | Vrai côté daemon : une trame n'est exécutée que reçue entière. | §4.6 |
+| D. Écriture échouée | Remise en file seulement si aucun octet de la trame n'est parti ; sinon appel traité comme en vol. Trois conditions normatives. | Vrai côté daemon : une trame n'est exécutée que reçue entière. Après une écriture partielle, l'état du socket n'est pas sûr. | §4.6 |
 
 ## 12. Arbitrages de l'opérateur
 
