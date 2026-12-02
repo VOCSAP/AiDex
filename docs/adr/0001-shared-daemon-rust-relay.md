@@ -36,7 +36,7 @@ Le protocole n'a pas d'état de session : chaque outil reçoit son chemin de pro
 | Caches de module | Un verdict par cache : cache de requête globale désactivé, `fileSizeCache` borné à un appel, `_upgradeAttempted` remis à faux sur échec. | Diffusion des invalidations entre isolats. |
 | Routage | Cinq voies : `read`, `write`, `long`, `search`, `host`. Table totale, vérifiée par test. | Affinité projet vers worker. |
 | Écritures | Une à la fois par projet, voie tenue jusqu'à la fin des tâches de fond ; `aidex_query` ne réindexe pas quand la voie est occupée ; délai SQLite de 250 ms et 1 s dans le daemon. | Le `busy_timeout` de 5 s seul. |
-| Pool | 1 à 4 workers courts à la demande ; un worker éphémère par tâche longue. | Pool fixe. |
+| Pool | 2 à 4 workers courts : un appel qui trouve tous les workers occupés attend en file, et un worker de plus n'est créé qu'au-delà de 300 ms d'attente. Plancher de 2, réversible à 1 sur mesure du compteur d'attentes. Un worker éphémère par tâche longue. | Pool fixe ; création dès que tous les workers sont occupés ; plancher de 1. |
 | Embeddings | Un worker par modèle derrière un `Embedder` distant posé sur `createEmbedder` ; recherche dans un worker sans modèle ; lot d'indexation en processus enfant. | Table de modèles dans un worker unique. |
 | Éviction | Par inactivité, en terminant le worker (MESURÉ, carte `613186f9`). | Plafond mémoire fixe ; `dispose()` seul. |
 | Repli | Serveur direct au démarrage de la session seulement. | Repli en cours de session. |

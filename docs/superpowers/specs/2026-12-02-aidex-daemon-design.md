@@ -67,8 +67,9 @@ La carte `749334ac` refait cet inventaire sur tout `src/` avant le code : la lis
 
 Mesures reprises des cartes `fee5dabb`, `36a1d0a2` et `613186f9` :
 
-- tree-sitter, better-sqlite3 (WAL) et onnxruntime fonctionnent dans des `worker_threads`. Un worker coûte environ 23 Mo RSS pour le premier, 80 Mo à quatre.
-- RAPPORTÉ par le developer de `749334ac`, avec le vrai `build/server/tools.js` chargé : créer un worker prend 0,2 à 0,26 s ; RSS 39 Mo sans worker, 79 Mo avec un, 81 Mo avec quatre.
+- tree-sitter, better-sqlite3 (WAL) et onnxruntime fonctionnent dans des `worker_threads`.
+- **Coût d'un worker du pool, mesure du lot 4** (RAPPORTÉ, Kleos #70323 ; Node 22.11, Windows, `Get-Process`, WS et privé). Un worker vivant et complet (`tools.js`, `global.db` et son schéma, vec0, port vers les workers de modèle) : 40 Mo WS et 46 Mo privés pour le premier, 34 à 35 Mo WS et 44 Mo privés pour chacun des suivants. Le créer prend 287 à 329 ms. Un appel dure 2,6 à 3,5 ms en régime ; un worker absorbe environ 314 appels par seconde, quatre workers 3,3 fois plus. Le passage d'un appel au worker par `postMessage` coûte 0,02 à 0,5 ms : négligeable.
+- **Chiffres retirés.** Les versions précédentes de ce document donnaient « 23 Mo pour le premier worker, 80 Mo à quatre » (carte `fee5dabb`) puis « 79 Mo avec un, 81 Mo avec quatre ». Ces mesures portaient sur des workers morts : un `worker_thread` qui annonce qu'il est prêt sans écouter son port parent sort seul, et sa mémoire est rendue avant la lecture. Le coût réel par worker est environ dix fois plus haut (RAPPORTÉ par le lot 4, qui a reproduit l'écart : 5 Mo sans écoute du port, 136 Mo avec, tout le reste égal). Le verdict de `fee5dabb` sur les addons natifs n'est pas touché : il reposait sur des parses et des requêtes rendus par les workers, donc exécutés (DÉDUIT).
 - `busy_timeout` effectif 5000 ms ; un second écrivain échoue après environ 5,5 s ; un lecteur n'est jamais bloqué.
 - `aidex_query` p50 3,7 à 9 ms ; réindexation à la volée 60 à 400 ms ; `aidex_search` 220 ms de CPU ONNX plus environ 4,1 s de rerank.
 - Un modèle `jina-code` en régime de requête : 331 à 367 Mo WS ; après un lot de 14 textes, environ 745 Mo WS qui ne redescendent pas ; rechargement 0,4 à 0,6 s.
@@ -82,7 +83,7 @@ aidex-relay (Rust, un par session)
    | TCP 127.0.0.1, trames, HMAC mutuel
 daemon Node (un par utilisateur et par racine de code)
    fil principal : sockets, sessions MCP, routeur, files par projet
-   +-- pool court          : 1 à N workers, lectures et écritures
+   +-- pool court          : 2 à N workers, lectures et écritures
    +-- workers longs       : un worker éphémère par tâche longue
    +-- worker de recherche : aidex_search, sans modèle
    +-- workers de modèle   : un par modèle d'embeddings, inférence seule
@@ -282,15 +283,22 @@ Une seule table, totale, vérifiée par un test contre `declaredTools()`. Elle p
 
 | Voie | Exécution | Outils (classement initial) |
 |---|---|---|
-| `read` | pool court, sans file | `query`, `signature`, `signatures`, `summary`, `tree`, `files`, `edges`, `status`, `coverage`, `links`, `scan`, `global_query`, `global_signatures`, `global_status` |
+| `read` | pool court | `query`, `signature`, `signatures`, `summary`, `tree`, `files`, `edges`, `status`, `coverage`, `links`, `global_query`, `global_signatures`, `global_status` |
 | `write` | pool court, une à la fois par projet | `update`, `remove`, `describe`, `link`, `unlink`, `note`, `task`, `tasks`, `session`, `global_refresh`, `global_guideline` |
-| `long` | worker éphémère ; 2 simultanés au plus ; `init` tient la voie d'écriture de son projet ; `global_init` exclusif | `init`, `global_init`, `screenshot`, `windows` |
+| `long` | worker éphémère ; 2 simultanés au plus ; `init` tient la voie d'écriture de son projet ; `global_init` exclusif ; `scan` ne tient aucune voie d'écriture | `init`, `global_init`, `screenshot`, `windows`, `scan` |
 | `search` | worker de recherche, 8 en vol au plus | `search` |
 | `host` | worker hôte unique | `viewer`, `settings`, `log` |
 
 Le classement de `tasks`, `scan`, `status`, `session` et `global_guideline` est SUPPOSÉ d'après leur nom ; la carte `749334ac` relit chaque handler.
 
-`scan` est classé `read` par son nom, mais c'est un parcours de disque de durée non bornée : candidat à la voie `long`, à mesurer au lot 4 avant de le déplacer.
+**DÉCISION : `scan` va en voie `long`, dans un worker éphémère, sans mécanisme nouveau.** Mesure du lot 4 (RAPPORTÉ) : `scan` est synchrone (parcours récursif), 5 à 50 ms sur un projet mais 15 à 71 s sur un dossier personnel entier, et rien dans l'appel ne distingue les deux cas ; 2 des 23 appels réels relevés dans les transcripts sont du second type. Il ne peut donc pas rester dans le pool court.
+
+| Option | Coût | Verdict |
+|---|---|---|
+| **Voie `long` existante, worker éphémère** | environ 0,3 s de création par appel, soit 7 s au total sur les 23 appels relevés | **retenu** |
+| Worker « lent » persistant, créé au premier scan, recyclé après 60 s, scans en file | une sixième sorte de worker, son cycle de vie et ses tests ; un scan de 5 ms attendrait derrière un scan de 71 s | écarté |
+
+Force décisive : le volume. `scan` est retiré de `tools/list` par défaut et compte 23 appels sur toute la trace ; 0,3 s de plus par appel ne se voit pas à l'échelle d'un tour d'agent, et un mécanisme de plus se paie à chaque lecture du code. Réouverture : une trace où `scan` est appelé en rafale.
 
 **Arguments relatifs au cwd.** Avant de transmettre un appel, le routeur rend absolus, contre le `cwd` du `HELLO`, les arguments de chemin. **La liste est dérivée des schémas déclarés, pas écrite à la main** : tout outil dont le schéma expose `path` (RAPPORTÉ : 26 des 33 outils), plus `target` de `coverage` et `save_path` de `screenshot`. Un outil ajouté par un merge upstream avec un `path` est donc couvert sans que personne y pense. Un chemin de fichier relatif au projet (`file`) n'est pas touché. Les handlers ne reçoivent plus jamais un chemin que `resolve()` compléterait par le cwd du daemon.
 
@@ -311,12 +319,15 @@ Le classement de `tasks`, `scan`, `status`, `session` et `global_guideline` est 
 
 ### 5.3 Taille du pool
 
-**DÉCISION : pool court de 1 à N workers, N = 4 par défaut (`AIDEX_DAEMON_WORKERS`, 1 à 16), créés à la demande, ramenés à 1 après 60 s d'inactivité et sans tâche de fond.**
+**DÉCISION : pool court de 2 à N workers, N = 4 par défaut (`AIDEX_DAEMON_WORKERS`, 2 à 16). Deux workers sont créés au démarrage. Un appel qui trouve tous les workers occupés attend en file ; un worker de plus n'est créé que si l'appel le plus ancien de la file attend depuis plus de 300 ms. Le pool revient à 2 après 60 s d'inactivité et sans tâche de fond.**
 
-- Mémoire à N = 4 : 80 Mo RSS (MESURÉ, `fee5dabb`) ; 81 Mo avec le vrai module d'outils (RAPPORTÉ, §2.3). Le premier worker porte presque tout le coût, les suivants 1 à 2 Mo.
-- Créer un worker prend 0,2 à 0,26 s (RAPPORTÉ), soit plus de vingt fois un appel court. **Un worker est donc créé au démarrage du daemon, avant le premier appel ; les suivants le sont sous charge**, quand un appel trouve tous les workers occupés. Le plancher du pool reste 1 : le dernier worker n'est jamais retiré.
-- Pire appel de la voie courte : 3 réindexations de 250 ms au plus face à un écrivain externe, 400 ms sinon. Un cinquième appel simultané attend donc moins d'une seconde au pire (DÉDUIT).
-- La demande réelle de concurrence n'est pas mesurée. Le daemon compte les attentes en file et les rend dans `daemon status` : N se recalibre sur ce compteur.
+Pourquoi une file plutôt qu'une création immédiate. Créer un worker prend environ 300 ms, un appel environ 3 ms (§2.3). Créer dès que tous les workers sont occupés ferait payer 300 ms pour éviter une attente cent fois plus courte, et 35 à 44 Mo pour rien. Un worker de plus ne sert que si le blocage dure plus que sa propre création : d'où le seuil. La valeur de 300 ms est SUPPOSÉE.
+
+Pourquoi un plancher de 2 et non de 1. Avec un seul worker, l'appel d'une session attend derrière la réindexation d'une autre, 60 à 400 ms, puis jusqu'à 300 ms de création : c'est exactement ce que la décision 3 de l'opérateur interdit. Avec deux, il faut deux blocages simultanés pour qu'une session attende. Le prix est un worker, environ 35 Mo WS et 44 Mo privés. Réouverture dans les deux sens : `daemon status` rend le compteur d'attentes en file (nombre, attente maximale, attentes de plus de 50 ms) ; s'il reste à zéro avec un seul worker, le plancher redescend à 1.
+
+- Pire attente en voie courte : 300 ms de seuil plus 300 ms de création, soit 600 ms, quand tous les workers sont pris par des blocages longs (DÉDUIT). Les blocages longs de cette voie sont une réindexation de 400 ms, ou 3 fois 250 ms face à un écrivain externe (§5.2).
+- Les tâches de plusieurs secondes n'entrent jamais dans ce pool : voie `long`.
+- La demande réelle de concurrence n'est pas mesurée (§9). N, le plancher et le seuil se recalibrent sur le compteur d'attentes, pas sur une intuition.
 
 ### 5.4 Workers de modèle, worker de recherche, éviction
 
@@ -443,11 +454,25 @@ Deux clones d'AiDex : un daemon par racine.
 
 ## 8. Mémoire attendue
 
-Pas de ratio : les instruments diffèrent. Composants :
+Toutes les lignes de ce tableau viennent du même instrument (`Get-Process`, WS et privé, Node 22.11, Windows), mesures du lot 4 (RAPPORTÉ, Kleos #70323) sauf mention.
 
-- daemon sans modèle : proche d'un serveur actuel, 106 à 116 Mo privés (SUPPOSÉ), plus environ 28 Mo RSS pour quatre workers (MESURÉ) ;
-- un worker de modèle `jina-code` : 331 à 367 Mo WS pour un processus nu plus ce worker (MESURÉ) ; environ 745 Mo WS après un lot, jusqu'à son recyclage ;
-- un relais Rust : non mesuré.
+| État du daemon, sans modèle | WS | Privé | Étiquette |
+|---|---|---|---|
+| Fil principal seul, sans pool | 89 Mo | 106 Mo | MESURÉ par le lot 4 |
+| Avec 1 worker | environ 130 Mo | environ 150 Mo | estimation du lot 4 |
+| Avec 2 workers, l'état de repos retenu | environ 165 Mo | environ 195 Mo | DÉDUIT : ligne précédente plus un worker suivant (35 et 44 Mo) |
+| Avec 4 workers | environ 250 Mo | environ 290 Mo | estimation du lot 4 |
+| Banc à 4 workers, au repos | 186 Mo | 230 Mo | MESURÉ ; base du banc 44 Mo WS, donc non additionnable aux lignes ci-dessus |
+| Banc à 4 workers, après 1600 appels | 197 à 216 Mo | 231 à 250 Mo | MESURÉ ; pic 252 et 305 |
+| Banc, workers terminés | 54 Mo | | MESURÉ |
+
+À ajouter selon l'usage :
+
+- un worker de modèle `jina-code` : 331 à 367 Mo WS pour un processus nu plus ce worker (MESURÉ, `613186f9`) ; jusqu'à 1436 Mo WS après un lot, rendus à sa terminaison (§5.4) ;
+- un worker éphémère par tâche longue en cours, de l'ordre d'un worker du pool (SUPPOSÉ) ;
+- un relais Rust par session : non mesuré.
+
+**Seuil de rentabilité.** Un serveur direct coûte environ 106 Mo privés (MESURÉ, `36a1d0a2`, même instrument). Le daemon au repos avec 2 workers coûte environ 195 Mo privés, plus les relais : égalité à 2 sessions, gain à partir de 3 (DÉDUIT, hors coût des relais et hors modèle). Le mode daemon ne rapporte donc rien à un utilisateur qui n'ouvre qu'une session, ce qui confirme qu'il doit rester optionnel (§12, Q3).
 
 Mesure finale, même instrument avant et après : carte `50a8be3a`.
 
