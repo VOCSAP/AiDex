@@ -95,7 +95,22 @@ Nouveaux modules : `src/daemon/` (`main`, `protocol`, `session`, `router`, `pool
 
 ### 4.1 Transport et découverte du port
 
-**DÉCISION : TCP `127.0.0.1`, port attribué par l'OS, publié dans un fichier d'état.** Le daemon écrit `~/.aidex/daemon/<racine8>.json` par écriture atomique après `listen` : `pid`, `started_at_ms`, `instance` (32 octets aléatoires), `port`, `code_root`, `build_id`, `proto_min`, `proto_max`. `<racine8>` : 8 premiers caractères hexadécimaux du sha256 du chemin canonique du dossier de `build/index.js`.
+**DÉCISION : TCP `127.0.0.1`, port attribué par l'OS, publié dans un fichier d'état.** Le daemon écrit `~/.aidex/daemon/<racine8>.json` par écriture atomique après `listen` : `pid`, `started_at_ms`, `instance` (32 octets aléatoires), `port`, `code_root`, `build_id`, `proto_min`, `proto_max`.
+
+**Racine de code et `<racine8>`, définition normative pour les deux implémentations.**
+
+- La racine de code est le chemin canonique du dossier `build`, celui qui contient `index.js`. Ce n'est pas la racine du dépôt : une installation par npm n'a pas de dépôt, et `--entry` peut désigner un build placé n'importe où.
+- Écriture du chemin : celle de `fs.realpathSync.native` côté daemon (`src/daemon/state-file.ts:36-38`), celle de `canonicalize` sans le préfixe `\\?\` côté relais. Sous Windows : lettre de lecteur, antislashs, casse du disque.
+- `<racine8>` : les 8 premiers caractères hexadécimaux, en minuscules, du SHA-256 des octets UTF-8 de ce chemin.
+- Vecteur : `C:\Users\x\AiDex\build` donne `9096ec6b`. MESURÉ : `printf '%s' 'C:\Users\x\AiDex\build' | sha256sum | cut -c1-8` rend `9096ec6b`.
+- SUPPOSÉ : les deux fonctions rendent la même chaîne pour tout chemin (jonction, lecteur réseau, nom 8.3). Une divergence rendrait le daemon introuvable pour ses relais ; un test croisé sur le poste est à ajouter au lot du relais.
+
+**Format du fichier d'état.**
+
+- JSON sur une ligne. Le relais lit quatre champs : `pid` (entier), `started_at_ms` (entier, millisecondes depuis 1970), `instance` (chaîne), `port` (entier). Les autres champs servent au diagnostic et à `daemon status`.
+- `instance` est une chaîne opaque, comparée en égalité de chaîne ; le daemon écrit 32 octets aléatoires en base64url sans padding.
+- Écriture atomique : fichier temporaire dans le même dossier, puis renommage. Un fichier illisible ou incomplet vaut un fichier périmé.
+- Publication : après `listen` ET après que le premier worker a chargé les addons natifs (§6.1). Un daemon qui ne peut pas servir ne se publie pas.
 
 | Option | Coût | Risque | Verdict |
 |---|---|---|---|
@@ -120,7 +135,10 @@ Force décisive : un second daemon est correct (§2.1), donc le port n'a pas à 
 | présent | vivant | acceptée, `instance` égal | session |
 | présent | vivant | acceptée, `instance` différent ou MAC faux | course de lancement |
 | présent | vivant | refusée ou sans réponse | « PID vivant, écoute fermée » : PID réutilisé ou daemon en fin de vie ; course de lancement, le nouveau daemon réécrit le fichier |
-| présent | vivant | acceptée, pas de `CHALLENGE` pendant 30 s | daemon muet : arrêt du PID après contrôle de `started_at_ms`, puis course de lancement |
+| présent | vivant | acceptée, pas de `CHALLENGE` pendant 30 s, **à une reconnexion** | daemon muet : arrêt du PID après contrôle de `started_at_ms`, puis course de lancement |
+| présent | vivant | acceptée, pas de `CHALLENGE`, **au démarrage de la session** | aucun arrêt de PID ; repli sur le serveur direct à la fin de la fenêtre de 10 s (§6.2) |
+
+`instance` est comparé sur `CHALLENGE` avant l'envoi d'`AUTH` : s'il diffère, le relais ferme la connexion sans avoir envoyé un octet d'authentification.
 
 Le relais ne tente jamais une connexion sans délai : le piège Windows des 2 s (RAPPORTÉ, Koryphaios) est borné à 300 ms.
 
@@ -196,7 +214,7 @@ Tranché par l'opérateur : pas de scellement en version 1 (§12, Q1).
 |---|---|
 | `proto` | égal à `AUTH_OK.proto` |
 | `relay_version`, `pid` | diagnostic |
-| `code_root` | refus si différent de celui du daemon |
+| `code_root` | le chemin canonique du dossier `build`, exactement la chaîne hachée pour `<racine8>` (§4.1). Le daemon la compare en égalité de chaîne à la sienne et répond `hello_invalid` si elle diffère |
 | `cwd` | chemin absolu validé ; base de résolution des arguments relatifs (§5.1) |
 | `tools_disable` | `null` si la variable est absente, sinon sa valeur, vide comprise |
 
@@ -214,8 +232,20 @@ Tranché par l'opérateur : pas de scellement en version 1 (§12, Q1).
 
 **DÉCISION : le relais garde `initialize` et `notifications/initialized` et les rejoue après chaque `WELCOME`**, avec un `id` réécrit, en avalant la réponse.
 
-- **Appel en vol à la coupure** : erreur JSON-RPC « aidex daemon connection lost; this call may or may not have been executed ». Jamais rejoué par le relais : `note` et `task` ne sont pas idempotents. La reprise garde donc la session, pas l'appel.
-- **Appel pas encore transmis** : mis en file, 64 au plus et 15 s au plus, puis transmis une fois. Au-delà : « NOT executed, retry ». Une erreur coûte un tour d'inférence ; un appel non transmis peut attendre sans risque.
+- **Appel en vol à la coupure** : erreur JSON-RPC `-32603`, « aidex daemon connection lost; this call may or may not have been executed ». Jamais rejoué par le relais : `note` et `task` ne sont pas idempotents. La reprise garde donc la session, pas l'appel.
+- **Appel pas encore transmis** : mis en file, 64 requêtes ou notifications au plus et 15 s au plus, puis transmis une fois. Au-delà : erreur `-32603`, « aidex daemon unreachable: this call was NOT executed, retry » ; une notification est abandonnée et journalisée. Une erreur coûte un tour d'inférence ; un appel non transmis peut attendre sans risque.
+- **Appel dont l'écriture sur le socket a échoué** : remis en tête de file, pas déclaré perdu. C'est juste à trois conditions, toutes normatives :
+  1. le relais écrit chaque trame par un seul `write_all` sur le socket, sans tampon intermédiaire (`relay/src/frame.rs:26-31`, DÉDUIT) : une erreur signifie alors que la trame n'a pas été remise entière au noyau ;
+  2. le relais ferme la connexion après toute erreur d'écriture et ne la réutilise jamais : la suite du flux serait décalée ;
+  3. le daemon n'exécute une trame qu'une fois reçue entière (`src/daemon/protocol.ts:78`, DÉDUIT), et jette sans l'exécuter une trame incomplète restée en tampon à la fermeture de la connexion. Il ne tente jamais de resynchroniser un flux.
+
+  L'inverse n'est pas vrai : une écriture réussie ne prouve pas l'exécution, c'est le cas « en vol » ci-dessus.
+- Une trame `MCP` porte un message JSON-RPC sur une ligne, sans saut de ligne. Les requêtes en vol sont indexées par le texte JSON de leur `id` : `1` et `"1"` sont deux requêtes.
+- **Identifiants de rejeu.** Le relais garde la dernière requête `initialize` et la dernière `notifications/initialized`. Après chaque `WELCOME` qui suit le premier, il envoie `initialize` avec l'`id` chaîne `aidex-relay-replay-<n>`, avale la réponse, envoie `notifications/initialized`, puis vide la file. Le daemon répond à cet `initialize` comme à tout autre : il ne reconnaît pas ce préfixe et ne lui donne aucun sens.
+- `ERROR` côté relais : reçu avant `AUTH_OK`, il n'est pas authentifié et mène à une course de lancement ; après `HELLO`, `shutting_down` mène à une nouvelle ouverture, tout autre code met fin à l'ouverture.
+- `WELCOME.global_env` : un objet `{NOM: valeur ou null}`.
+- `BYE {"reason": "stdin closed"}` à la fermeture de stdin ; le relais sort avec le code 0.
+- Écriture sur le socket : 10 s au plus.
 - Reconnexion : 100 ms doublés jusqu'à 5 s, gigue de 0 à 25 pourcent.
 - `PING` toutes les 15 s, `PONG` attendu en 10 s.
 - Tous les délais du relais et du daemon sont comptés sur une horloge monotone. Au réveil d'une veille, un `PING` sans réponse mène à une reconnexion ordinaire.
@@ -304,16 +334,31 @@ Le port 3334 n'appartient pas à cette voie : c'est le serveur de progression de
 
 1. Le relais vérifie ou crée la clé.
 2. Il suit la table du §4.1.
-3. Course de lancement : création exclusive de `~/.aidex/daemon/<racine8>.launch`. Le gagnant lance `<node> build/index.js daemon run`, détaché, sans fenêtre, cwd `~/.aidex`, `CREATE_BREAKAWAY_FROM_JOB` (retiré et journalisé si refusé). Les perdants relisent le fichier d'état après 200 à 800 ms. Verrou périmé après 15 s ou PID mort.
+3. Course de lancement : création exclusive de `~/.aidex/daemon/<racine8>.launch`, qui contient le PID du relais gagnant. Le gagnant lance `<node> <entry> daemon run`, détaché, sans fenêtre, cwd `~/.aidex`, stdin nul, stdout et stderr ajoutés à `~/.aidex/daemon/daemon.out.log`, `CREATE_BREAKAWAY_FROM_JOB` (retiré et journalisé si refusé). Il garde le verrou jusqu'à l'ouverture de sa session, puis le supprime. Les perdants relisent le fichier d'état après 200 à 800 ms. Verrou périmé après 15 s ou PID mort.
+
+   Le gagnant surveille le processus lancé. S'il sort avant de s'être publié, le relais le journalise, libère le verrou et relance après 100 ms doublés jusqu'à 5 s. **Exception : code de sortie 3**, par lequel le daemon dit que ses addons natifs ne se chargent pas (mauvaise version de Node). Le relais ne relance pas, écrit la cause sur stderr et passe tout de suite au repli.
 4. Le relais ne lit aucun octet de stdin avant `WELCOME`.
 
-Interpréteur : `--node`, sinon `AIDEX_NODE`, sinon `node` du PATH. Environnement du daemon : celui du relais, moins `AIDEX_TOOLS_DISABLE` et les variables `CLAUDE_CODE_*`.
+**Point d'entrée** : `--entry`, sinon `<racine>/build/index.js` déduit de l'emplacement du binaire (`<racine>/relay/target/<profil>/aidex-relay`). La déduction ne vaut que pour un relais resté là où `cargo` l'a construit ; c'est le cas retenu par l'opérateur (§12, Q3).
+
+**Interpréteur** : `--node`, sinon `AIDEX_NODE`, sinon `node` du PATH. L'ordre ne change pas : c'est celui de `bin/aidex`, et refuser de démarrer sans réglage casserait l'usage sans configuration d'un utilisateur dont le `node` du PATH est le bon. Deux garde-fous couvrent le cas où il ne l'est pas, comme sur le poste de l'opérateur (Node 24 dans le PATH, addons compilés pour Node 22) :
+
+- `aidex setup` écrit toujours `--node` et `--entry` dans la configuration MCP, avec le Node qui exécute `setup`. Le `node` du PATH n'est donc atteint que par une configuration écrite à la main.
+- Le daemon charge les addons natifs dans son premier worker avant de se publier. En cas d'échec il sort avec le code 3 et un message qui nomme `AIDEX_NODE`, au lieu de laisser le relais attendre 10 s. Le repli échouera lui aussi avec ce même Node : l'erreur remonte alors à Claude Code avec sa cause, ce qui vaut mieux qu'un serveur muet.
+
+Écarté : lire dans `build/` le Node qui a compilé le TypeScript. Ce n'est pas forcément celui pour lequel `npm install` a compilé les addons, et le mode direct ne le ferait pas.
+
+**Environnement du daemon** : celui du relais, moins `AIDEX_TOOLS_DISABLE` et toute variable `CLAUDE_CODE_*` (comparaison insensible à la casse sous Windows). Le daemon n'écrit que des diagnostics sur stdout.
 
 **Daemon en trop.** Chaque daemon relit le fichier d'état 2 s après son `listen`, puis toutes les 30 s. S'il n'y figure plus, il ferme son écoute, ne touche pas au fichier, et sort quand sa dernière session se ferme. Entre-temps il sert ses sessions, correct mais dégradé (§2.1).
 
 ### 6.2 Repli sur le serveur direct
 
-**DÉCISION : repli au démarrage de la session seulement.** Sans `WELCOME` dans les 10 s, le relais lance `<node> build/index.js` avec son stdio d'origine. `AIDEX_DAEMON=off` force ce chemin. Sans binaire de relais, la configuration MCP garde la forme actuelle.
+**DÉCISION : repli au démarrage de la session seulement.** Sans `WELCOME` dans les 10 s, le relais lance `<node> <entry>` avec son stdio d'origine. La fenêtre de 10 s part du lancement du relais et couvre découverte, lancement, authentification et `WELCOME`. `AIDEX_DAEMON=off` force ce chemin sans contacter le daemon. Sans binaire de relais, la configuration MCP garde la forme actuelle.
+
+**Daemon muet au démarrage.** La détection d'un daemon muet demande 30 s, plus que la fenêtre de 10 s. Au démarrage, le relais ne tue donc rien : il se replie à 10 s. Raison : arrêter un daemon coupe toutes les sessions, et 10 s sans réponse sur un poste chargé ne prouvent pas un blocage. La détection des 30 s reste aux relais déjà connectés, à leur reconnexion.
+
+Résidu accepté : un daemon muet auquel plus aucun relais n'est connecté n'est arrêté par personne, et chaque nouvelle session se replie après 10 s. Le recours est `aidex daemon stop` (§6.3). Chaque relais en repli écrit sa cause sur stderr.
 
 Un serveur de repli est un écrivain externe au daemon : il relève du point 4 du §5.2.
 
@@ -323,6 +368,7 @@ Toute sortie commence par le retrait du fichier d'état (§4.1).
 
 - **Inactivité** : `AIDEX_DAEMON_IDLE_SEC` secondes sans session (600 par défaut, 0 pour jamais). Fermer l'écoute, attendre les poignées de main en cours, recompter, sortir si zéro.
 - **Arrêt demandé** : refuser les nouvelles sessions, laisser finir les appels en vol et les tâches de fond (10 s au plus), puis fermer.
+- **`aidex daemon stop` face à un daemon muet** : sans réponse à `CONTROL stop` en 5 s, la commande arrête le PID du fichier d'état, après le même contrôle de `started_at_ms` à 2 s près que le relais, puis retire le fichier. C'est le seul recours quand aucun relais n'est connecté (§6.2).
 - **Fermeture** : workers de modèle terminés, connexions `global.db` fermées, viewer et Log Hub arrêtés.
 - Un rejet non géré du fil principal est journalisé sans sortie. Un worker qui meurt est recréé ; son appel en vol reçoit une erreur.
 
@@ -381,6 +427,8 @@ Mesure finale, même instrument avant et après : carte `50a8be3a`.
 | Durée de démarrage du daemon jusqu'à `listen` | `749334ac` | fenêtre de repli de 10 s |
 | Écart entre `started_at_ms` et l'heure de création lue par le relais, sur 20 lancements | `f161cce3` | tolérance de 2 s |
 | RSS d'un relais au repos | `f161cce3` | bilan mémoire |
+| Le code `cfg(unix)` du relais compile et passe ses tests (aucune cible Linux sur le poste, RAPPORTÉ) | `f161cce3` | le relais n'est livré que pour Windows |
+| `realpathSync.native` et `canonicalize` rendent la même chaîne sur une jonction, un lecteur réseau, un nom 8.3 | `f161cce3` | règle d'écriture du chemin du §4.1 |
 | Un daemon lancé depuis une tuile Kory survit à sa fermeture | `f161cce3` | lancement hors job |
 | Mémoire du processus après la fin d'un worker de modèle gonflé | `613186f9` | modèles en processus enfant, décision 5 à rouvrir |
 | Coût d'un worker du pool qui charge vec0 et ouvre `global.db` | `613186f9` | façade `getEmbeddings()` distante |
@@ -420,6 +468,17 @@ Citations du challenger relues une par une dans le code avant d'être reprises.
 | Port 3334 attribué à tort à `settings` | accepté, corrigé | §2.2, §5.5 |
 
 Non examinés par le challenger, traités ici sans contradicteur : veille de la machine (§4.6, horloge monotone), course à la création de la clé (§4.3, lien dur). Reste une mesure : plusieurs `Server` MCP dans le SDK (§9).
+
+## 11 bis. Arbitrages de réalisation du relais (2026-12-02)
+
+Quatre points laissés ouverts par la spec, tranchés après lecture de `relay/PROTOCOL-NOTES.md` et du code du relais. Les précisions normatives de ces notes sont reportées aux §4.1, §4.4, §4.6, §6.1 et §6.2 ; en cas d'écart, la spec fait foi.
+
+| Point | Décision | Raison | Où |
+|---|---|---|---|
+| A. Daemon muet et fenêtre de 10 s | Au démarrage : repli à 10 s, aucun arrêt de PID. Les 30 s ne valent qu'aux reconnexions. | Arrêter un daemon coupe toutes les sessions ; 10 s ne prouvent pas un blocage. Résidu couvert par `aidex daemon stop`. | §4.1, §6.2, §6.3 |
+| B. `code_root` du `HELLO` | Chemin canonique du dossier `build`, la chaîne hachée pour `<racine8>`. | Une seule règle d'écriture pour les deux usages ; la racine du dépôt n'existe pas pour une installation npm. | §4.1, §4.4 |
+| C. Point d'entrée et Node | `--entry` sinon déduction ; `--node`, `AIDEX_NODE`, puis `node` du PATH, inchangé. `aidex setup` écrit toujours les deux ; le daemon vérifie ses addons avant de se publier et sort avec le code 3 sinon. | Garder l'usage sans configuration, et rendre l'échec immédiat et lisible là où le PATH est faux. | §6.1 |
+| D. Écriture échouée | Remise en file, sous trois conditions normatives. | Vrai côté daemon : une trame n'est exécutée que reçue entière. | §4.6 |
 
 ## 12. Arbitrages de l'opérateur
 
