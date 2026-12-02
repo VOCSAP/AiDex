@@ -335,7 +335,17 @@ Le classement de `tasks`, `scan`, `status`, `session` et `global_guideline` est 
 | `inflated_idle_sec` | un worker gonflé est terminé après ce délai sans requête | 60 |
 | `max_model_workers` | garde-fou | 3 |
 
-Un worker en cours d'inférence n'est jamais terminé. Seuils 8 et 60 SUPPOSÉS. SUPPOSÉ aussi : terminer le fil rend la mémoire au système.
+Un worker en cours d'inférence n'est jamais terminé. Seuils 8 et 60 SUPPOSÉS.
+
+**Terminer le fil rend la mémoire.** RAPPORTÉ par le developer du lot 3, vrai `jina-code` dans un worker : WS du processus de 1436 Mo à 50 Mo après `worker.terminate()`, puis 3 à 5 Mo de plus par cycle de création. La décision 5 de l'opérateur tient : pas de processus enfant pour les modèles. La dérive de 3 à 5 Mo par cycle est bornée en pratique par l'arrêt du daemon à l'inactivité ; `daemon status` rend le nombre de cycles pour qu'elle se voie.
+
+**DÉCISION : ces quatre valeurs sont des constantes, sans variable d'environnement ni clé de `~/.aidex/llm.json`.** Elles restent des paramètres du constructeur de `ModelManager`, pour les tests seulement. Raisons : un réglage que personne ne tournera est une constante ; deux des quatre valeurs sont encore supposées, donc les figer dans une surface de configuration reviendrait à promettre un contrat sur un chiffre non mesuré ; et sur ce fork, changer une constante coûte un build, que le daemon prend seul (§6.4). Réouverture : une mesure qui montre qu'un poste a besoin d'une autre valeur que les autres.
+
+**DÉCISION : « gonflé » est collant.** Un worker qui a traité un appel de plus de 8 textes garde le délai court jusqu'à sa terminaison, même si toutes ses requêtes suivantes sont unitaires. C'est voulu : la mémoire prise par un lot ne redescend pas tant que le fil vit (MESURÉ, `613186f9`), donc l'état « gonflé » décrit la mémoire du worker, pas sa dernière requête. Seule la terminaison le remet à zéro.
+
+**DÉCISION : une éviction pour faire place attend la fin du `terminate()` de l'ancien worker avant de créer le nouveau**, 2 s au plus, après quoi la création part quand même. Raison : le plafond `max_model_workers` est un garde-fou de mémoire ; laisser l'ancien worker (jusqu'à 1436 Mo) et le chargement du nouveau se recouvrir défait ce garde-fou au moment exact où il sert. L'attente est petite devant le rechargement du modèle, 0,4 à 0,6 s. Ce chemin n'est pas atteint aujourd'hui : le plafond vaut la taille du registre, 3 modèles. Si tous les workers sont occupés au plafond, la demande échoue avec une erreur explicite plutôt que d'attendre.
+
+**DÉCISION : pas de façade distante du store.** Ouvrir `global.db` et charger vec0 dans un worker coûte environ 1 Mo (RAPPORTÉ, lot 3). Chaque worker du pool les ouvre donc lui-même ; seule l'inférence est distante, par `createEmbedder`.
 
 Écritures dans `global.db` : courtes, depuis plusieurs workers, arbitrées par le délai de 1 s du §5.2 ; pas de file dédiée en version 1.
 
@@ -454,8 +464,8 @@ Mesure finale, même instrument avant et après : carte `50a8be3a`.
 | Le code `cfg(unix)` du relais compile et passe ses tests (aucune cible Linux sur le poste, RAPPORTÉ) | `f161cce3` | le relais n'est livré que pour Windows |
 | `realpathSync.native` et `canonicalize` rendent la même chaîne sur une jonction, un lecteur réseau, un nom 8.3 | `f161cce3` | règle d'écriture du chemin du §4.1 |
 | Un daemon lancé depuis une tuile Kory survit à sa fermeture | `f161cce3` | lancement hors job |
-| Mémoire du processus après la fin d'un worker de modèle gonflé | `613186f9` | modèles en processus enfant, décision 5 à rouvrir |
-| Coût d'un worker du pool qui charge vec0 et ouvre `global.db` | `613186f9` | façade `getEmbeddings()` distante |
+| Mémoire du processus après la fin d'un worker de modèle gonflé | FAIT (lot 3) : WS 1436 vers 50 Mo | sans objet, §5.4 |
+| Coût d'un worker du pool qui charge vec0 et ouvre `global.db` | FAIT (lot 3) : environ 1 Mo | sans objet, §5.4 |
 | Chevauchement réel des appels AiDex entre sessions, sur la trace | `50a8be3a` | N, délais du §5.2 |
 
 ## 10. Lots
