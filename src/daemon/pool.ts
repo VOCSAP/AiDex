@@ -130,6 +130,7 @@ export class WorkerSlot {
      * A call that outlasts `timeoutMs`, or whose worker ends, gets an error result.
      */
     run(call: RoutedCall, timeoutMs?: number): Promise<Execution> {
+        if (this.exited) return Promise.reject(new Error(`the tool worker has exited; ${call.name} was not sent`));
         return new Promise((resolve) => {
             this.nextId += 1;
             this.calls += 1;
@@ -615,11 +616,30 @@ export class SharedWorkerExecutor implements Executor {
 
     constructor(private readonly options: Pick<PoolOptions, 'workerUrl' | 'workerData' | 'connectModels' | 'bootTimeoutMs' | 'closeWaitMs'> = {}) {}
 
+    /**
+     * A call past its timeoutMs gets an error result and frees its lane, but
+     * the worker is left running: it holds the state of every session.
+     */
     async run(call: RoutedCall): Promise<Execution> {
         if (this.closed) throw new Error('the daemon is shutting down');
         const slot = this.current();
         await slot.ready;
-        return slot.run(call);
+        const running = slot.run(call);
+        if (call.timeoutMs === undefined) return running;
+        const timeoutMs = call.timeoutMs;
+        let timer: NodeJS.Timeout | undefined;
+        const late = new Promise<Execution>((resolve) => {
+            timer = setTimeout(() => resolve({
+                result: failure(`${call.name} did not answer within ${timeoutMs} ms; its lane was released, the worker keeps running`),
+                background: Promise.resolve(),
+            }), timeoutMs);
+            timer.unref();
+        });
+        try {
+            return await Promise.race([running, late]);
+        } finally {
+            clearTimeout(timer);
+        }
     }
 
     /** The thread id of the worker, proved by a round trip; null when there is none. */

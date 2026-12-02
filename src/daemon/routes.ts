@@ -21,8 +21,8 @@ export interface Route {
     skipStaleReindexWhenBusy?: boolean;
     /** Longest the call may run before its worker is stopped; absent leaves it unbounded. */
     timeoutMs?: number;
-    /** A numeric argument, in seconds, the call waits on purpose: it is added to timeoutMs. */
-    timeoutPlusSecondsArg?: string;
+    /** A numeric argument, in seconds, the call waits on purpose: it is added to timeoutMs, up to `max`. */
+    timeoutPlusSeconds?: { arg: string; max: number };
 }
 
 export const REINDEX_BUSY_MS = 250;
@@ -30,6 +30,12 @@ export const WRITE_BUSY_MS = 1000;
 /** Above the interactive region selection (120 s) plus the post-processing steps (up to 70 s). */
 export const SCREENSHOT_TIMEOUT_MS = 200_000;
 export const WINDOWS_TIMEOUT_MS = 60_000;
+/** The screenshot handler refuses a longer delay (MAX_DELAY_SECONDS); a test holds the two equal. */
+export const SCREENSHOT_MAX_DELAY_SECONDS = 60;
+/** Bounds a host call without ending the shared worker that keeps the viewer and the Log Hub. */
+export const HOST_TIMEOUT_MS = 30_000;
+/** Above the embedding bound (120 s) plus the rerank bound (10 s); translate and expand have none. */
+export const SEARCH_TIMEOUT_MS = 150_000;
 
 const read = (busyMs?: number): Route => ({ lane: 'read', busyMs });
 const write: Route = { lane: 'write', busyMs: WRITE_BUSY_MS };
@@ -64,15 +70,20 @@ export const ROUTES: Readonly<Record<string, Route>> = {
 
     init: { lane: 'long' },
     global_init: { lane: 'long', exclusive: true, noProjectLane: true },
-    screenshot: { lane: 'long', noProjectLane: true, timeoutMs: SCREENSHOT_TIMEOUT_MS, timeoutPlusSecondsArg: 'delay' },
+    screenshot: {
+        lane: 'long',
+        noProjectLane: true,
+        timeoutMs: SCREENSHOT_TIMEOUT_MS,
+        timeoutPlusSeconds: { arg: 'delay', max: SCREENSHOT_MAX_DELAY_SECONDS },
+    },
     windows: { lane: 'long', noProjectLane: true, timeoutMs: WINDOWS_TIMEOUT_MS },
     scan: { lane: 'long', noProjectLane: true },
 
-    search: { lane: 'search' },
+    search: { lane: 'search', timeoutMs: SEARCH_TIMEOUT_MS },
 
-    viewer: { lane: 'host' },
-    settings: { lane: 'host' },
-    log: { lane: 'host' },
+    viewer: { lane: 'host', timeoutMs: HOST_TIMEOUT_MS },
+    settings: { lane: 'host', timeoutMs: HOST_TIMEOUT_MS },
+    log: { lane: 'host', timeoutMs: HOST_TIMEOUT_MS },
 };
 
 const UNKNOWN_TOOL: Route = write;
@@ -84,8 +95,9 @@ export function routeOf(toolName: string): Route {
 
 export function callTimeoutOf(route: Route, args: Record<string, unknown>): number | undefined {
     if (route.timeoutMs === undefined) return undefined;
-    const extra = route.timeoutPlusSecondsArg === undefined ? undefined : args[route.timeoutPlusSecondsArg];
-    const seconds = typeof extra === 'number' && Number.isFinite(extra) && extra > 0 ? extra : 0;
+    const plus = route.timeoutPlusSeconds;
+    const extra = plus === undefined ? undefined : args[plus.arg];
+    const seconds = plus !== undefined && typeof extra === 'number' && extra > 0 ? Math.min(extra, plus.max) : 0;
     return route.timeoutMs + seconds * 1000;
 }
 

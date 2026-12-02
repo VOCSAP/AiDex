@@ -8,7 +8,7 @@
  * - pushed (green): In sync with remote
  */
 
-import { simpleGit, SimpleGit, StatusResult } from 'simple-git';
+import { simpleGit, SimpleGit, SimpleGitOptions, StatusResult } from 'simple-git';
 import path from 'path';
 import { normalizePath } from '../commands/shared.js';
 
@@ -28,12 +28,16 @@ export interface GitStatusInfo {
 // Implementation
 // ============================================================
 
+/** A git process silent for this long is killed: the viewer start awaits it, and one stuck git would hold the host lane. */
+export const GIT_BLOCK_TIMEOUT_MS = 10_000;
+const GIT_OPTIONS: Partial<SimpleGitOptions> = { timeout: { block: GIT_BLOCK_TIMEOUT_MS } };
+
 /**
  * Check if a directory is inside a git repository (traverses parent dirs)
  */
 export async function isGitRepo(projectPath: string): Promise<boolean> {
     try {
-        return await simpleGit(projectPath).checkIsRepo();
+        return await simpleGit(projectPath, GIT_OPTIONS).checkIsRepo();
     } catch {
         return false;
     }
@@ -52,7 +56,7 @@ export async function getGitStatus(projectPath: string): Promise<GitStatusInfo> 
         };
     }
 
-    const git: SimpleGit = simpleGit(projectPath);
+    const git: SimpleGit = simpleGit(projectPath, GIT_OPTIONS);
     const fileStatuses = new Map<string, GitFileStatus>();
 
     try {

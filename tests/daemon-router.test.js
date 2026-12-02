@@ -5,7 +5,7 @@
  * call leaves behind.
  */
 
-import { mkdirSync, writeFileSync, existsSync } from 'fs';
+import { mkdirSync, readFileSync, writeFileSync, existsSync } from 'fs';
 import { join, resolve } from 'path';
 
 import { BUILD_URL, runProbe } from './helpers/build-probe.js';
@@ -154,7 +154,28 @@ describe('a bound of its own for screenshot and windows', () => {
         expect(bound('screenshot', { delay: 5 })).toBe(routes.SCREENSHOT_TIMEOUT_MS + 5000);
         for (const delay of [-3, Number.NaN, '5', null]) expect(bound('screenshot', { delay })).toBe(routes.SCREENSHOT_TIMEOUT_MS);
         expect(bound('windows', { delay: 5 })).toBe(routes.WINDOWS_TIMEOUT_MS);
-        for (const name of ['init', 'scan', 'global_init', 'query', 'update', 'search', 'viewer']) expect(bound(name)).toBeUndefined();
+        for (const name of ['init', 'scan', 'global_init', 'query', 'update']) expect(bound(name)).toBeUndefined();
+    });
+
+    test('the delay added to the screenshot bound stops at the longest delay the handler accepts', () => {
+        const bound = (delay) => routes.callTimeoutOf(routes.routeOf('aidex_screenshot'), { delay });
+        const ceiling = routes.SCREENSHOT_TIMEOUT_MS + routes.SCREENSHOT_MAX_DELAY_SECONDS * 1000;
+        expect(bound(routes.SCREENSHOT_MAX_DELAY_SECONDS)).toBe(ceiling);
+        for (const delay of [61, 2_200_000, 1e12, Number.POSITIVE_INFINITY]) expect(bound(delay)).toBe(ceiling);
+        expect(ceiling).toBeLessThan(2 ** 31 - 1);
+    });
+
+    test('that longest delay is the one the screenshot handler enforces', () => {
+        const source = readFileSync(join(resolve('src'), 'commands', 'screenshot', 'screenshot.ts'), 'utf-8');
+        const declared = source.match(/const MAX_DELAY_SECONDS = (\d+);/);
+        expect(declared).not.toBeNull();
+        expect(Number(declared[1])).toBe(routes.SCREENSHOT_MAX_DELAY_SECONDS);
+    });
+
+    test('host and search calls get a bound too', () => {
+        const bound = (name) => routes.callTimeoutOf(routes.routeOf(`aidex_${name}`), {});
+        for (const name of ['viewer', 'settings', 'log']) expect(bound(name)).toBe(routes.HOST_TIMEOUT_MS);
+        expect(bound('search')).toBe(routes.SEARCH_TIMEOUT_MS);
     });
 
     test('the screenshot bound is above the interactive region selection plus its post-processing', () => {

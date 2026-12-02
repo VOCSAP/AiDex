@@ -17,7 +17,7 @@ import { BUILD_URL } from './helpers/build-probe.js';
 import { control, makeHome, openSession, removeHome, rpc, startDaemon } from './helpers/daemon-harness.js';
 
 const at = (name) => import(new URL(name, BUILD_URL).href);
-const { Pool, EphemeralExecutor, LaneExecutor, SharedWorkerExecutor, WorkerBootTimeout, parseWorkerCeiling, POOL_DEFAULTS } = await at('daemon/pool.js');
+const { Pool, EphemeralExecutor, LaneExecutor, SharedWorkerExecutor, WorkerBootTimeout, WorkerSlot, parseWorkerCeiling, POOL_DEFAULTS } = await at('daemon/pool.js');
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const FAKE = pathToFileURL(join(HERE, 'helpers', 'fake-pool-worker.js'));
@@ -249,6 +249,19 @@ describe('a call that never returns, a worker that dies', () => {
         const controller = new AbortController();
         await expect(pool.run(call('echo', {}, { signal: controller.signal }))).rejects.toThrow(/no tool worker could be started/);
         expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0);
+    });
+});
+
+describe('a worker slot whose thread has ended', () => {
+    test('a call sent to it is refused instead of being posted to nobody', async () => {
+        const slot = new WorkerSlot({ workerUrl: FAKE, bootTimeoutMs: 5000 });
+        try {
+            await slot.ready;
+            expect(text(await slot.run(call('crash')))).toMatch(/exited with code 7 during the call/);
+            await expect(slot.run(call('echo'))).rejects.toThrow(/the tool worker has exited; aidex_echo was not sent/);
+        } finally {
+            await slot.terminate();
+        }
     });
 });
 
@@ -597,6 +610,28 @@ describe('one shared worker for a lane', () => {
         const next = body(await executor.run(call('echo', {}, { lane: 'host' }))).thread;
         expect(next).not.toBe(first);
         expect(executor.created).toBe(2);
+    });
+
+    test('a call past its bound gets an error naming it and frees its lane, and the same worker answers the next call', async () => {
+        const executor = shared();
+        const first = body(await executor.run(call('echo', {}, { lane: 'host' }))).thread;
+        const started = Date.now();
+        const hung = await executor.run(call('hang', {}, { lane: 'host', timeoutMs: 300 }));
+        expect(Date.now() - started).toBeLessThan(1500);
+        expect(text(hung)).toMatch(/aidex_hang did not answer within 300 ms; its lane was released/);
+        await hung.background;
+        const next = await executor.run(call('echo', {}, { lane: 'host', timeoutMs: 300 }));
+        expect(body(next).thread).toBe(first);
+        expect(await executor.ping()).toBe(first);
+        expect(executor.created).toBe(1);
+    });
+
+    test('a worker that is too slow to start is forgotten at once, before its thread has ended', async () => {
+        const executor = shared({ bootTimeoutMs: 300, workerData: { bootDelayMs: 5000 } });
+        await expect(executor.run(call('echo', {}, { lane: 'host' }))).rejects.toBeInstanceOf(WorkerBootTimeout);
+        const started = Date.now();
+        expect(await executor.ping(1000)).toBeNull();
+        expect(Date.now() - started).toBeLessThan(200);
     });
 
     test('it is not retired when idle', async () => {
