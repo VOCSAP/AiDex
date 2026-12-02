@@ -68,7 +68,17 @@ export async function runDaemon(): Promise<void> {
     const pool = new Pool({ max: ceiling.max, connectModels });
     const longCalls = new EphemeralExecutor({ connectModels });
     const inThread = new InThreadExecutor();
-    await pool.start();
+    try {
+        await pool.start();
+    } catch (err) {
+        console.error(
+            `aidex daemon: the tool workers do not start under ${process.execPath} (node ${process.version}): ${(err as Error).message}\n`
+            + 'Set AIDEX_NODE to the node binary the addons were built for, or run npm rebuild.',
+        );
+        await pool.close();
+        await models.close();
+        process.exit(EXIT_ADDONS);
+    }
     const executor = new LaneExecutor({ read: pool, write: pool, long: longCalls, search: inThread, host: inThread });
     const router = new Router(executor, { tools: declaredTools() });
 

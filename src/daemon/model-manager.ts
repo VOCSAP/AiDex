@@ -6,6 +6,7 @@
 
 import { MessageChannel, Worker, type MessagePort } from 'worker_threads';
 import { getModel, type EmbeddingModel } from '../embeddings/model-registry.js';
+import type { ModelWorkerStarted } from './model-worker.js';
 import type { EmbedReply, EmbedRequest } from './remote-embedder.js';
 
 export interface ModelManagerOptions {
@@ -50,7 +51,8 @@ function checkRequest(raw: unknown): CheckedRequest {
 interface Pending {
     resolve: (vectors: Float32Array[]) => void;
     reject: (error: Error) => void;
-    timer: NodeJS.Timeout;
+    /** Armed when the model worker starts the inference, so the model load is not counted. */
+    timer?: NodeJS.Timeout;
 }
 
 interface Entry {
@@ -62,6 +64,8 @@ interface Entry {
     lastUsed: number;
     lastError?: Error;
     timer?: NodeJS.Timeout;
+    /** A request outlasted its bound and the worker is being ended. */
+    stuck?: boolean;
 }
 
 export interface ModelManagerStats {
@@ -74,6 +78,7 @@ export interface ModelManagerStats {
 export class ModelManager {
     private readonly entries = new Map<string, Entry>();
     private readonly starting = new Map<string, Promise<Entry>>();
+    private readonly ending = new Map<string, Promise<void>>();
     private readonly ports = new Set<MessagePort>();
     private readonly options: Required<ModelManagerOptions>;
     private closed = false;
@@ -96,9 +101,7 @@ export class ModelManager {
         if (texts.length > this.options.batchTextsThreshold) entry.inflated = true;
         return new Promise((resolve, reject) => {
             entry.nextId += 1;
-            const timer = setTimeout(() => this.onRequestTimeout(entry), this.options.requestTimeoutMs);
-            timer.unref();
-            entry.pending.set(entry.nextId, { resolve, reject, timer });
+            entry.pending.set(entry.nextId, { resolve, reject });
             entry.worker.postMessage({ id: entry.nextId, texts });
         });
     }
@@ -148,7 +151,7 @@ export class ModelManager {
         if (existing) return Promise.resolve(existing);
         const pending = this.starting.get(model.id);
         if (pending) return pending;
-        const made = this.makeRoom().then(() => {
+        const made = this.makeRoom().then(() => this.ending.get(model.id)).then(() => {
             if (this.closed) throw new Error(SHUT_DOWN);
             return this.start(model);
         });
@@ -186,15 +189,20 @@ export class ModelManager {
         const entry: Entry = { model, worker, pending: new Map(), nextId: 0, inflated: false, lastUsed: Date.now() };
         this.entries.set(model.id, entry);
         this.created += 1;
-        worker.on('message', (reply: EmbedReply) => this.onReply(entry, reply));
+        worker.on('message', (reply: EmbedReply | ModelWorkerStarted) => this.onReply(entry, reply));
         worker.on('error', (err) => { entry.lastError = err; });
         worker.on('exit', (code) => this.onExit(entry, code));
         return entry;
     }
 
-    private onReply(entry: Entry, reply: EmbedReply): void {
+    private onReply(entry: Entry, reply: EmbedReply | ModelWorkerStarted): void {
         const call = entry.pending.get(reply.id);
         if (!call) return;
+        if ('started' in reply) {
+            call.timer = setTimeout(() => this.onRequestTimeout(entry), this.options.requestTimeoutMs);
+            call.timer.unref();
+            return;
+        }
         clearTimeout(call.timer);
         entry.pending.delete(reply.id);
         entry.lastUsed = Date.now();
@@ -214,10 +222,17 @@ export class ModelManager {
         entry.pending.clear();
     }
 
+    /** One stuck worker is one timeout; its replacement starts only once this thread has ended. */
     private onRequestTimeout(entry: Entry): void {
+        if (entry.stuck) return;
+        entry.stuck = true;
         this.timeouts += 1;
         entry.lastError = new Error(`an embedding request did not answer within ${this.options.requestTimeoutMs} ms`);
-        void this.terminate(entry);
+        const ended = this.terminate(entry);
+        this.ending.set(entry.model.id, ended);
+        void ended.finally(() => {
+            if (this.ending.get(entry.model.id) === ended) this.ending.delete(entry.model.id);
+        });
     }
 
     private arm(entry: Entry): void {

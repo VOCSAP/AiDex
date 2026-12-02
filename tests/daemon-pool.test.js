@@ -241,6 +241,101 @@ describe('a call that never returns, a worker that dies', () => {
     });
 });
 
+describe('a worker stopped after a timeout', () => {
+    test('the background work of an earlier call on that worker runs to its end before the worker is ended', async () => {
+        const pool = await makePool({ min: 1, max: 1, callTimeoutMs: 300 });
+        const started = Date.now();
+        const earlier = await pool.run(call('background', { ms: 1500 }));
+        let earlierEndedAt;
+        void earlier.background.then(() => { earlierEndedAt = Date.now() - started; });
+        const hung = await pool.run(call('hang'));
+        expect(text(hung)).toMatch(/did not answer within 300 ms/);
+        await earlier.background;
+        expect(earlierEndedAt).toBeGreaterThanOrEqual(1400);
+    });
+
+    test('background work that never ends holds the worker only up to the background wait', async () => {
+        const pool = await makePool({ min: 1, max: 1, callTimeoutMs: 300, backgroundWaitMs: 500 });
+        const before = pool.stats().workers[0].threadId;
+        await pool.run(call('never_ends'));
+        const started = Date.now();
+        await pool.run(call('hang'));
+        await sleep(1200);
+        const stats = pool.stats();
+        expect(stats.workers.map((w) => w.threadId)).not.toContain(before);
+        expect(Date.now() - started).toBeLessThan(3000);
+    });
+
+    test('the timed-out call keeps its project lane until its thread has ended, not merely until its bound', async () => {
+        const pool = await makePool({ min: 1, max: 1, callTimeoutMs: 300, backgroundWaitMs: 800 });
+        await pool.run(call('never_ends'));
+        const started = Date.now();
+        const hung = await pool.run(call('hang'));
+        const resultAt = Date.now() - started;
+        await hung.background;
+        const backgroundAt = Date.now() - started;
+        expect(resultAt).toBeLessThan(700);
+        expect(backgroundAt).toBeGreaterThanOrEqual(1000);
+    });
+
+    test('its replacement is started at once, the stopping worker no longer counts towards the floor', async () => {
+        const pool = await makePool({ min: 1, max: 4, spawnWaitMs: 1500, callTimeoutMs: 300, backgroundWaitMs: 3000 });
+        await pool.run(call('never_ends'));
+        await pool.run(call('hang'));
+        const started = Date.now();
+        const served = await pool.run(call('echo'));
+        expect(Date.now() - started).toBeLessThan(800);
+        expect(body(served).thread).toBeGreaterThan(0);
+        expect(pool.stats().created).toBe(2);
+    });
+});
+
+describe('a call cancelled in the queue', () => {
+    test('a read waiting behind busy workers that is cancelled never starts', async () => {
+        const pool = await makePool({ max: 2 });
+        const busy = [pool.run(call('sleep', { ms: 500 })), pool.run(call('sleep', { ms: 500 }))];
+        await sleep(30);
+        const controller = new AbortController();
+        const waiting = pool.run(call('echo', {}, { signal: controller.signal }));
+        expect(pool.stats().queued).toBe(1);
+        controller.abort();
+        expect(pool.stats().queued).toBe(0);
+        const cancelledAt = Date.now();
+        await expect(waiting).rejects.toThrow(/cancelled before it started/);
+        expect(Date.now() - cancelledAt).toBeLessThan(200);
+        await Promise.all(busy);
+        await sleep(50);
+        expect(pool.stats().workers.reduce((n, w) => n + w.calls, 0)).toBe(2);
+    });
+
+    test('a call already cancelled never enters the queue', async () => {
+        const pool = await makePool();
+        const controller = new AbortController();
+        controller.abort();
+        await expect(pool.run(call('echo', {}, { signal: controller.signal }))).rejects.toThrow(/cancelled before it started/);
+        expect(pool.stats().workers.reduce((n, w) => n + w.calls, 0)).toBe(0);
+    });
+});
+
+describe('a worker that keeps failing to start above the floor', () => {
+    test('the next attempt waits longer each time instead of every spawn threshold', async () => {
+        const { tmpdir } = await import('os');
+        const flag = join(tmpdir(), `aidex-boot-crash-${process.pid}-${Date.now()}`);
+        const pool = await makePool({ min: 1, max: 3, spawnWaitMs: 50, workerData: { bootCrashFile: flag } });
+        writeFileSync(flag, 'x');
+        const busy = pool.run(call('sleep', { ms: 2000 }));
+        const waiting = pool.run(call('echo'));
+        await sleep(1600);
+        const attempts = pool.stats().created - 1;
+        expect(attempts).toBeGreaterThanOrEqual(2);
+        expect(attempts).toBeLessThanOrEqual(6);
+        await busy;
+        await waiting;
+        const { rmSync } = await import('fs');
+        rmSync(flag, { force: true });
+    });
+});
+
 describe('closing', () => {
     test('queued calls are refused, running ones finish, and nothing runs afterwards', async () => {
         const pool = await makePool({ max: 2 });

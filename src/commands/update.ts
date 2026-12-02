@@ -14,7 +14,7 @@ import { createExcludedPathFilter, shortHash } from './init.js';
 import { validateIndex, noIndexError, withDatabase, withProjectDb, cliCommand } from './shared.js';
 import { readCoverage } from '../coverage/rule.js';
 import { invalidateGlobalCache } from './global/global-query.js';
-import { trackBackground } from './background-tasks.js';
+import { startBackgroundWrite } from './background-tasks.js';
 import { rebuildCandidateEdgeTargets } from '../relations/candidate-edges.js';
 
 async function notifyEmbeddingsFileUpdated(projectPath: string, filePath: string): Promise<void> {
@@ -311,7 +311,7 @@ export function update(params: UpdateParams): UpdateResult {
             invalidateGlobalCache();
 
             // Fire-and-forget: refresh embeddings for this file (no-op if not enabled).
-            trackBackground(notifyEmbeddingsFileUpdated(params.path, relativePath));
+            startBackgroundWrite(() => notifyEmbeddingsFileUpdated(params.path, relativePath));
 
             return {
                 success: true,
@@ -382,7 +382,7 @@ export function remove(params: RemoveParams): RemoveResult {
                 db.transaction(() => rebuildCandidateEdgeTargets(queries));
 
                 // Fire-and-forget: drop embeddings for this file (no-op if not enabled).
-                trackBackground(notifyEmbeddingsFileRemoved(projectPath, relativePath));
+                startBackgroundWrite(() => notifyEmbeddingsFileRemoved(projectPath, relativePath));
 
                 return {
                     success: true,

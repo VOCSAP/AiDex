@@ -5,6 +5,7 @@
 
 import { isMainThread, parentPort, threadId, workerData, type MessagePort } from 'worker_threads';
 import type { ToolCallOptions } from '../server/tools.js';
+import { portEmbedSend, remoteEmbedderFactory, watchEmbedPort } from './remote-embedder.js';
 
 export interface WorkerBoot {
     /** Port to the ModelManager of the daemon, when the embeddings go through it. */
@@ -34,13 +35,13 @@ async function main(): Promise<void> {
         console.error(`aidex daemon worker ${threadId}: unhandled rejection:`, reason);
     });
 
+    if (boot.models) watchEmbedPort(boot.models);
     const { handleToolCall } = await import('../server/tools.js');
     const { runInBackgroundScope } = await import('../commands/background-tasks.js');
     const { runWithBusyTimeout } = await import('../db/busy-timeout.js');
     if (boot.models) {
         const models = boot.models;
         const { setEmbedderFactory } = await import('../embeddings/embedder.js');
-        const { remoteEmbedderFactory, portEmbedSend } = await import('./remote-embedder.js');
         setEmbedderFactory(remoteEmbedderFactory((model) => portEmbedSend(models, model.id)));
     }
 

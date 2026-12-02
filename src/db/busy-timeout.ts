@@ -31,6 +31,18 @@ export function runWithBusyTimeout<T>(ms: number | null, fn: () => T): T {
     return perCall.run(checked(ms), fn);
 }
 
+/** SQLite wait of the work a call starts without awaiting it: embedding writes to global.db. */
+export const BACKGROUND_WRITE_BUSY_MS = 1000;
+
+/**
+ * Runs `fn` under the background write wait when the caller has a wait of its
+ * own, so an embedding started by a 250 ms read still waits 1 s on global.db.
+ * Without a per-call wait (the direct server), the module-wide setting stays.
+ */
+export function runAsBackgroundWrite<T>(fn: () => T): T {
+    return perCall.getStore() === undefined ? fn() : perCall.run(BACKGROUND_WRITE_BUSY_MS, fn);
+}
+
 function effective(): number | null {
     const own = perCall.getStore();
     return own === undefined ? busyTimeoutMs : own;

@@ -5,6 +5,7 @@
  */
 
 import { AsyncLocalStorage } from 'async_hooks';
+import { runAsBackgroundWrite } from '../db/busy-timeout.js';
 
 const pending = new Set<Promise<void>>();
 const scopes = new AsyncLocalStorage<Set<Promise<void>>>();
@@ -20,6 +21,11 @@ export function trackBackground(task: Promise<unknown>): void {
     });
     pending.add(settled);
     own?.add(settled);
+}
+
+/** Starts and tracks a background write; it runs under the background SQLite wait, not the caller's. */
+export function startBackgroundWrite(task: () => Promise<unknown>): void {
+    trackBackground(runAsBackgroundWrite(task));
 }
 
 /** Resolves once no tracked task is left, including tasks added while waiting. */

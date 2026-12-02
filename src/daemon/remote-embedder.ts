@@ -67,6 +67,15 @@ function stateOf(port: MessagePort): PortState {
     return own;
 }
 
+/**
+ * Starts watching `port` for its close. A MessagePort reports its close only
+ * to listeners already there, so an isolate calls this as soon as it holds the
+ * port: a send after the daemon has closed it then rejects instead of hanging.
+ */
+export function watchEmbedPort(port: MessagePort): void {
+    stateOf(port);
+}
+
 /** The send function of an isolate that reaches the manager through `port`. */
 export function portEmbedSend(port: MessagePort, modelId: string): EmbedSend {
     const state = stateOf(port);

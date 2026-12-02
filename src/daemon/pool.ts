@@ -5,6 +5,7 @@
 
 import { Worker, type MessagePort } from 'worker_threads';
 import type { Execution, Executor, RoutedCall, ToolResult } from './executor.js';
+import { CallCancelled } from './router.js';
 import type { Lane } from './routes.js';
 import type { FromWorker, ToWorker, WorkerBoot } from './worker.js';
 
@@ -16,6 +17,10 @@ export const POOL_DEFAULTS = {
     callTimeoutMs: 60_000,
     bootTimeoutMs: 30_000,
     closeWaitMs: 10_000,
+    /** Same bound as the router's hold of a project lane for background work. */
+    backgroundWaitMs: 30_000,
+    /** Ceiling of the growing delay between failed starts of a worker above the floor. */
+    maxStartBackoffMs: 30_000,
 } as const;
 
 export const WORKER_CEILING = { min: 2, max: 16 } as const;
@@ -38,6 +43,8 @@ export interface SlotOptions {
     connectModels?: () => MessagePort;
     workerData?: Record<string, unknown>;
     bootTimeoutMs: number;
+    /** Longest wait for the background work of other calls before a timed-out worker is ended. */
+    backgroundWaitMs?: number;
 }
 
 interface Running {
@@ -65,8 +72,10 @@ export class WorkerSlot {
     private lastError?: Error;
     private readonly pongs = new Map<number, (threadId: number) => void>();
     private readonly exitListeners: Array<() => void> = [];
+    private readonly backgroundWaitMs: number;
 
     constructor(options: SlotOptions) {
+        this.backgroundWaitMs = options.backgroundWaitMs ?? POOL_DEFAULTS.backgroundWaitMs;
         const models = options.connectModels?.();
         const boot: WorkerBoot & Record<string, unknown> = { ...options.workerData, models };
         this.worker = new Worker(options.workerUrl, { workerData: boot, transferList: models ? [models] : [] });
@@ -134,8 +143,7 @@ export class WorkerSlot {
                     this.timedOut = true;
                     this.stopping = true;
                     running.settle({ result: failure(`${call.name} did not answer within ${timeoutMs} ms; its worker was stopped`), background });
-                    endBackground();
-                    void this.terminate();
+                    this.stopAfterOtherWork(id);
                 }, timeoutMs);
                 running.timer.unref();
             }
@@ -166,6 +174,24 @@ export class WorkerSlot {
         this.stopping = true;
         if (this.exited) return;
         await this.worker.terminate();
+    }
+
+    /**
+     * Ends the thread of a call that outlasted its bound once the background
+     * work of the other calls it ran is over, or after the background wait.
+     * The timed-out call's own background, and so its project lane, ends with the thread.
+     */
+    private stopAfterOtherWork(timedOutId: number): void {
+        const others = [...this.pending].filter(([id]) => id !== timedOutId).map(([, entry]) => entry.background);
+        let giveUp: NodeJS.Timeout | undefined;
+        const bound = new Promise<void>((resolve) => {
+            giveUp = setTimeout(resolve, this.backgroundWaitMs);
+            giveUp.unref();
+        });
+        void Promise.race([Promise.all(others), bound]).then(() => {
+            clearTimeout(giveUp);
+            return this.terminate();
+        });
     }
 
     private onMessage(message: FromWorker): void {
@@ -218,6 +244,8 @@ export interface PoolOptions {
     callTimeoutMs?: number;
     bootTimeoutMs?: number;
     closeWaitMs?: number;
+    backgroundWaitMs?: number;
+    maxStartBackoffMs?: number;
     workerUrl?: URL;
     workerData?: Record<string, unknown>;
     connectModels?: () => MessagePort;
@@ -230,6 +258,8 @@ interface Queued {
     reject: (error: Error) => void;
     queuedAt: number;
     waited: boolean;
+    /** Stops listening to the call's signal. */
+    detach: () => void;
 }
 
 interface Member {
@@ -264,6 +294,8 @@ export class Pool implements Executor {
     private starting = 0;
     private closed = false;
     private spawnTimer?: NodeJS.Timeout;
+    private startFailures = 0;
+    private lastStartFailure = 0;
     private counters = { created: 0, retired: 0, timeouts: 0, crashes: 0, queuedCalls: 0, maxWaitMs: 0, waitsOver50Ms: 0 };
 
     constructor(options: PoolOptions = {}) {
@@ -281,10 +313,26 @@ export class Pool implements Executor {
         if (this.members.length < this.options.min) throw new Error('the tool workers did not start');
     }
 
+    /** A call whose signal aborts while it waits in the queue leaves it and never starts. */
     run(call: RoutedCall): Promise<Execution> {
         if (this.closed) return Promise.reject(new Error('the daemon is shutting down'));
+        if (call.signal?.aborted) return Promise.reject(new CallCancelled());
         return new Promise((resolve, reject) => {
-            const entry: Queued = { call, resolve, reject, queuedAt: Date.now(), waited: false };
+            const onAbort = () => {
+                const at = this.queue.indexOf(entry);
+                if (at === -1) return;
+                this.queue.splice(at, 1);
+                reject(new CallCancelled());
+            };
+            const entry: Queued = {
+                call,
+                resolve,
+                reject,
+                queuedAt: Date.now(),
+                waited: false,
+                detach: () => call.signal?.removeEventListener('abort', onAbort),
+            };
+            call.signal?.addEventListener('abort', onAbort, { once: true });
             this.queue.push(entry);
             this.ensureFloor();
             this.dispatch();
@@ -311,7 +359,10 @@ export class Pool implements Executor {
     async close(): Promise<void> {
         this.closed = true;
         clearTimeout(this.spawnTimer);
-        for (const entry of this.queue.splice(0)) entry.reject(new Error('the daemon is shutting down'));
+        for (const entry of this.queue.splice(0)) {
+            entry.detach();
+            entry.reject(new Error('the daemon is shutting down'));
+        }
         const settled = new Promise<void>((resolve) => {
             const check = () => {
                 if (this.members.every((m) => m.backgrounds === 0 && !m.slot.busy)) resolve();
@@ -328,8 +379,10 @@ export class Pool implements Executor {
         }));
     }
 
+    /** Counts live workers only: one being stopped after a timeout gets its replacement at once. */
     private ensureFloor(): void {
-        const missing = this.options.min - this.members.length - this.starting;
+        const live = this.members.filter((m) => m.slot.alive).length;
+        const missing = this.options.min - live - this.starting;
         for (let i = 0; i < missing; i += 1) void this.spawn();
     }
 
@@ -342,6 +395,7 @@ export class Pool implements Executor {
             connectModels: this.options.connectModels,
             workerData: this.options.workerData,
             bootTimeoutMs: this.options.bootTimeoutMs,
+            backgroundWaitMs: this.options.backgroundWaitMs,
         });
         try {
             await slot.ready;
@@ -357,10 +411,13 @@ export class Pool implements Executor {
             };
             slot.onceExit(() => this.onExit(member));
             this.members.push(member);
+            this.startFailures = 0;
             this.becameIdle(member);
         } catch (err) {
             this.log(`aidex daemon: a tool worker failed to start: ${(err as Error).message}`);
             void slot.terminate();
+            this.startFailures += 1;
+            this.lastStartFailure = Date.now();
             if (this.members.length === 0 && this.starting === 1) {
                 for (const entry of this.queue.splice(0)) entry.reject(new Error('no tool worker could be started'));
             }
@@ -387,7 +444,13 @@ export class Pool implements Executor {
 
     private dispatch(): void {
         for (let member = this.idleMember(); member && this.queue.length > 0; member = this.idleMember()) {
-            this.serve(member, this.queue.shift()!);
+            const entry = this.queue.shift()!;
+            entry.detach();
+            if (entry.call.signal?.aborted) {
+                entry.reject(new CallCancelled());
+                continue;
+            }
+            this.serve(member, entry);
         }
         if (this.queue.length > 0) this.armSpawn();
     }
@@ -402,7 +465,10 @@ export class Pool implements Executor {
         }
         member.backgrounds += 1;
         void member.slot.run(entry.call, this.options.callTimeoutMs).then((execution) => {
-            if (member.slot.timedOut) this.counters.timeouts += 1;
+            if (member.slot.timedOut) {
+                this.counters.timeouts += 1;
+                this.ensureFloor();
+            }
             entry.resolve(execution);
             this.becameIdle(member);
             this.dispatch();
@@ -416,11 +482,20 @@ export class Pool implements Executor {
         if (this.members.length <= this.options.min) return;
         member.idleTimer = setTimeout(() => {
             if (member.slot.busy || member.backgrounds > 0 || this.members.length <= this.options.min) return;
+            const at = this.members.indexOf(member);
+            if (at === -1) return;
             this.counters.retired += 1;
-            this.members.splice(this.members.indexOf(member), 1);
+            this.members.splice(at, 1);
             void member.slot.terminate();
         }, this.options.idleMs);
         member.idleTimer.unref();
+    }
+
+    /** After failed starts, the next start waits twice as long each time, up to maxStartBackoffMs. */
+    private nextStartAt(): number {
+        if (this.startFailures === 0) return 0;
+        const backoff = Math.min(this.options.spawnWaitMs * 2 ** this.startFailures, this.options.maxStartBackoffMs);
+        return this.lastStartFailure + backoff;
     }
 
     /** One more worker is created for the oldest queued call once it has waited past the threshold. */
@@ -428,12 +503,13 @@ export class Pool implements Executor {
         if (this.spawnTimer || this.closed) return;
         if (this.starting > 0 || this.members.length + this.starting >= this.options.max) return;
         const oldest = this.queue[0]!;
-        const delay = Math.max(0, oldest.queuedAt + this.options.spawnWaitMs - Date.now());
+        const delay = Math.max(0, oldest.queuedAt + this.options.spawnWaitMs - Date.now(), this.nextStartAt() - Date.now());
         this.spawnTimer = setTimeout(() => {
             this.spawnTimer = undefined;
             const head = this.queue[0];
             if (!head || this.closed) return;
-            const waitedLongEnough = Date.now() - head.queuedAt >= this.options.spawnWaitMs;
+            const now = Date.now();
+            const waitedLongEnough = now - head.queuedAt >= this.options.spawnWaitMs && now >= this.nextStartAt();
             if (waitedLongEnough && this.starting === 0 && this.members.length < this.options.max) void this.spawn();
             else this.armSpawn();
         }, delay);

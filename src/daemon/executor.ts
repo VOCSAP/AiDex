@@ -17,6 +17,8 @@ export interface RoutedCall {
     options: ToolCallOptions;
     /** SQLite wait for this call; `null` leaves the default. */
     busyMs: number | null;
+    /** Aborted when the client cancels the call or its session closes; a call still queued then never starts. */
+    signal?: AbortSignal;
 }
 
 export interface Execution {

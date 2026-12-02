@@ -310,6 +310,37 @@ describe('what the daemon refuses to start on', () => {
             removeHome(work);
         }
     }, 40000);
+
+    test('tool workers that cannot start: exit 3, a message naming AIDEX_NODE, nothing published', async () => {
+        const home = makeHome();
+        const work = mkdtempSync(join(tmpdir(), 'aidex-worker-hook-'));
+        try {
+            writeKey(home);
+            writeFileSync(join(work, 'hooks.mjs'), `
+                export async function resolve(specifier, context, next) {
+                    if (/daemon\\/worker\\.js$/.test(specifier)) {
+                        return { url: 'data:text/javascript,process.exit(9)', shortCircuit: true };
+                    }
+                    return next(specifier, context);
+                }
+            `);
+            writeFileSync(join(work, 'register.mjs'), `import { register } from 'node:module';\nregister(${JSON.stringify(pathToFileURL(join(work, 'hooks.mjs')).href)});\n`);
+            const child = spawn(NODE_BIN, ['--import', pathToFileURL(join(work, 'register.mjs')).href, ENTRY, 'daemon', 'run'], {
+                env: { ...process.env, HOME: home, USERPROFILE: home },
+                stdio: ['ignore', 'pipe', 'pipe'],
+            });
+            let stderr = '';
+            child.stderr.on('data', (d) => { stderr += d; });
+            const code = await new Promise((resolve) => child.once('exit', resolve));
+            expect(code).toBe(3);
+            expect(stderr).toContain('tool workers do not start');
+            expect(stderr).toContain('AIDEX_NODE');
+            expect(existsSync(statePathOf(home))).toBe(false);
+        } finally {
+            removeHome(home);
+            removeHome(work);
+        }
+    }, 40000);
 });
 
 describe('a daemon that does not answer a stop request', () => {

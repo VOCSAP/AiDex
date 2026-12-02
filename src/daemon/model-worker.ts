@@ -10,6 +10,12 @@ import { getModel } from '../embeddings/model-registry.js';
 import type { EmbeddingModel } from '../embeddings/model-registry.js';
 import type { EmbedReply } from './remote-embedder.js';
 
+/** Posted when the model is loaded and the inference of a request begins: its time bound starts here. */
+export interface ModelWorkerStarted {
+    id: number;
+    started: true;
+}
+
 interface WorkerRequest {
     id: number;
     texts: string[];
@@ -29,6 +35,8 @@ function serve(port: MessagePort, model: EmbeddingModel): void {
                 if (loading === attempt) loading = undefined;
                 throw err;
             }
+            const started: ModelWorkerStarted = { id: request.id, started: true };
+            port.postMessage(started);
             const vectors = await embedder.embed(request.texts);
             const reply: EmbedReply = { id: request.id, vectors };
             port.postMessage(reply, vectors.map((v) => v.buffer as ArrayBuffer));

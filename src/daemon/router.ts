@@ -177,6 +177,7 @@ export class Router {
                     args,
                     options: skipStaleReindex ? { skipStaleReindex: true } : {},
                     busyMs: route.busyMs ?? null,
+                    signal: context.signal,
                 });
             } catch (err) {
                 releaseProject?.();

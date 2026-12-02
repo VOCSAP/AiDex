@@ -163,9 +163,27 @@ export class Session {
         this.transport = new RelayTransport((json) => this.send(FrameType.MCP, json), maxInFlight);
         this.server = buildMcpServer({
             toolsDisable: hello.tools_disable,
-            callTool: (name, args, signal) =>
-                router.call(name, args, { cwd: hello.cwd, signal: AbortSignal.any([signal, this.closing.signal]) }),
+            callTool: (name, args, signal) => this.callOnce(router, name, args, signal),
         });
+    }
+
+    /**
+     * One controller per call, aborted by the client's cancel or by the session
+     * closing. AbortSignal.any is avoided: on a long-lived signal it keeps one
+     * entry per call (nodejs/node#55351).
+     */
+    private async callOnce(router: Router, name: string, args: Record<string, unknown>, signal: AbortSignal) {
+        const own = new AbortController();
+        const abort = () => own.abort();
+        if (signal.aborted || this.closing.signal.aborted) own.abort();
+        signal.addEventListener('abort', abort, { once: true });
+        this.closing.signal.addEventListener('abort', abort, { once: true });
+        try {
+            return await router.call(name, args, { cwd: this.hello.cwd, signal: own.signal });
+        } finally {
+            signal.removeEventListener('abort', abort);
+            this.closing.signal.removeEventListener('abort', abort);
+        }
     }
 
     get inFlight(): number {

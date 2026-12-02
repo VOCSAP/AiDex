@@ -10,12 +10,14 @@
  *   aidex_never_ends  answers at once, never reports its background work over
  */
 
+import { existsSync } from 'node:fs';
 import { parentPort, threadId, workerData } from 'node:worker_threads';
 
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 if (workerData.bootDelayMs) await wait(workerData.bootDelayMs);
 if (workerData.bootCrash) process.exit(9);
+if (workerData.bootCrashFile && existsSync(workerData.bootCrashFile)) process.exit(9);
 
 const text = (value) => ({ content: [{ type: 'text', text: JSON.stringify(value) }] });
 

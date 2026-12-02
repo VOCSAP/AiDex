@@ -21,7 +21,48 @@ import {
 const at = (name) => import(new URL(name, BUILD_URL).href);
 const { Router, CallCancelled } = await at('daemon/router.js');
 const routes = await at('daemon/routes.js');
-const { runInBackgroundScope, trackBackground, pendingBackground } = await at('commands/background-tasks.js');
+const { runInBackgroundScope, trackBackground, pendingBackground, startBackgroundWrite } = await at('commands/background-tasks.js');
+
+const BACKGROUND_WAIT_HOOKS = `
+const stub = (base) => [
+    'import { currentBusyTimeout } from ' + JSON.stringify(base + 'db/busy-timeout.js') + ';',
+    'const rec = (kind) => async () => { (globalThis.__waits ??= []).push([kind, currentBusyTimeout()]); };',
+    "export function getEmbeddings() { return { updateFile: rec('update'), removeFile: rec('remove'), onNoteChanged: rec('note'), onTaskChanged: rec('task') }; }",
+].join('\\n');
+export async function resolve(specifier, context, next) {
+    if (specifier === '../embeddings/index.js' && /commands\\/(update|note|task)\\.js$/.test(context.parentURL ?? '')) {
+        const base = new URL('../', context.parentURL).href;
+        return { url: 'data:text/javascript,' + encodeURIComponent(stub(base)), shortCircuit: true };
+    }
+    return next(specifier, context);
+}
+`;
+
+const BACKGROUND_WAIT_PROBE = `
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+const B = process.env.AIDEX_BUILD_URL;
+const dir = join(process.env.PROBE_WORK, 'proj');
+mkdirSync(join(dir, 'src'), { recursive: true });
+writeFileSync(join(dir, 'src', 'a.ts'), 'export function first(): number { return 1; }\\n');
+writeFileSync(join(dir, 'src', 'b.ts'), 'export function second(): number { return 2; }\\n');
+const { init } = await import(B + 'commands/init.js');
+await init({ path: dir });
+const { runWithBusyTimeout, currentBusyTimeout } = await import(B + 'db/busy-timeout.js');
+const { update, remove } = await import(B + 'commands/update.js');
+const { note } = await import(B + 'commands/note.js');
+const { task } = await import(B + 'commands/task.js');
+const { pendingBackground } = await import(B + 'commands/background-tasks.js');
+writeFileSync(join(dir, 'src', 'a.ts'), 'export function first(): number { return 1; }\\nexport function third(): string { return "x"; }\\n');
+runWithBusyTimeout(250, () => {
+    update({ path: dir, file: 'src/a.ts' });
+    remove({ path: dir, file: 'src/b.ts' });
+    note({ path: dir, note: 'a note' });
+    task({ path: dir, action: 'create', title: 'a task' });
+});
+await pendingBackground();
+console.log('PROBE_RESULT ' + JSON.stringify({ waits: globalThis.__waits ?? [], after: currentBusyTimeout() }));
+`;
 
 const once = (fn) => {
     let value;
@@ -645,6 +686,14 @@ describe('cancellation before a call starts', () => {
         expect(startedNames(exec)).toEqual(['aidex_scan', 'aidex_scan', 'aidex_update']);
     });
 
+    test('the executor gets the signal of the call, so a queue behind the router can drop it too', async () => {
+        const { exec, call } = setup();
+        const controller = new AbortController();
+        void call('status', { path: P }, { signal: controller.signal });
+        await tick();
+        expect(exec.started[0].signal).toBe(controller.signal);
+    });
+
     test('a call cancelled once running is left to finish', async () => {
         const { exec, call } = setup();
         const controller = new AbortController();
@@ -737,16 +786,41 @@ describe('background scope', () => {
     });
 });
 
+const busy = await at('db/busy-timeout.js');
+
+describe('the SQLite wait of background work', () => {
+    test('work started without awaiting it waits 1 s whatever the wait of the call, and the direct server keeps its own', async () => {
+        expect(busy.runWithBusyTimeout(250, () => busy.runAsBackgroundWrite(() => busy.currentBusyTimeout()))).toBe(busy.BACKGROUND_WRITE_BUSY_MS);
+        expect(busy.BACKGROUND_WRITE_BUSY_MS).toBe(1000);
+        expect(busy.runAsBackgroundWrite(() => busy.currentBusyTimeout())).toBe(busy.DEFAULT_BUSY_TIMEOUT_MS);
+        let seen;
+        busy.runWithBusyTimeout(250, () => startBackgroundWrite(async () => {
+            await tick();
+            seen = busy.currentBusyTimeout();
+        }));
+        await pendingBackground();
+        expect(seen).toBe(1000);
+    });
+
+    test('the embedding refresh of update, remove, note and task runs under that wait, not the 250 ms of the call', () => {
+        const r = runProbe(BACKGROUND_WAIT_PROBE, { hooksSource: BACKGROUND_WAIT_HOOKS });
+        expect(r.waits.sort()).toEqual([['note', 1000], ['remove', 1000], ['task', 1000], ['update', 1000]].sort());
+        expect(r.after).toBe(busy.DEFAULT_BUSY_TIMEOUT_MS);
+    }, 60000);
+});
+
 const SESSION_CLOSE_PROBE = `
 const B = process.env.AIDEX_BUILD_URL;
 const { Session } = await import(B + 'daemon/session.js');
 const { Router } = await import(B + 'daemon/router.js');
 const { FrameType } = await import(B + 'daemon/protocol.js');
 
+const { getEventListeners } = await import('node:events');
 const started = [];
 const open = [];
 const executor = {
     run(call) {
+        if (call.args.marker === 'quick') return Promise.resolve({ result: { content: [{ type: 'text', text: 'ok' }] }, background: Promise.resolve() });
         started.push(call.args.marker);
         return new Promise((done) => open.push(() => done({ result: { content: [{ type: 'text', text: 'ok' }] }, background: Promise.resolve() })));
     },
@@ -762,6 +836,11 @@ const tick = () => new Promise((r) => setTimeout(r, 30));
 session.handleFrame(frame({ id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 't', version: '0' } } }));
 await tick();
 session.handleFrame(frame({ method: 'notifications/initialized' }));
+for (const id of [10, 11, 12]) {
+    session.handleFrame(frame({ id, method: 'tools/call', params: { name: 'aidex_update', arguments: { path: 'quick-' + id, marker: 'quick' } } }));
+}
+await tick();
+const listenersAfterCalls = getEventListeners(session.closing.signal, 'abort').length;
 for (const [id, marker] of [[2, 'running'], [3, 'queued']]) {
     session.handleFrame(frame({ id, method: 'tools/call', params: { name: 'aidex_update', arguments: { path: 'proj', marker } } }));
 }
@@ -770,16 +849,21 @@ const before = [...started];
 await session.close();
 for (const finish of open.splice(0)) finish();
 await tick();
-console.log('PROBE_RESULT ' + JSON.stringify({ before, after: started, write: router.stats().write, held: router.stats().projectsHeld }));
+console.log('PROBE_RESULT ' + JSON.stringify({ before, after: started, write: router.stats().write, held: router.stats().projectsHeld, listenersAfterCalls }));
 `;
 
 describe('a session that closes', () => {
+    const sessionClose = once(() => runProbe(SESSION_CLOSE_PROBE));
     test('its calls still waiting for a lane never start, and they leave nothing held', () => {
-        const r = runProbe(SESSION_CLOSE_PROBE);
+        const r = sessionClose();
         expect(r.before).toEqual(['running']);
         expect(r.after).toEqual(['running']);
         expect(r.write).toEqual({ running: 0, queued: 0 });
         expect(r.held).toBe(0);
+    });
+
+    test('a finished call leaves no listener on the session, so calls do not pile up on it', () => {
+        expect(sessionClose().listenersAfterCalls).toBe(0);
     });
 });
 

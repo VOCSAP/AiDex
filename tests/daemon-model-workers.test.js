@@ -32,6 +32,7 @@ export async function pipeline(task, id) {
     throw new Error('stub load failure');
   }
   log({ event: 'load', id });
+  if (process.env.STUB_LOAD_MS) await new Promise((resolve) => setTimeout(resolve, Number(process.env.STUB_LOAD_MS)));
   setInterval(() => log({ event: 'alive' }), 100);
   const dim = id.includes('bge-small') ? 384 : 768;
   return async (texts) => {
@@ -109,7 +110,7 @@ const ISOLATE = `
 import { workerData, parentPort } from 'node:worker_threads';
 const base = workerData.base;
 const { setEmbedderFactory, getEmbedder } = await import(base + 'embeddings/embedder.js');
-const { remoteEmbedderFactory, portEmbedSend } = await import(base + 'daemon/remote-embedder.js');
+const { remoteEmbedderFactory, portEmbedSend, watchEmbedPort } = await import(base + 'daemon/remote-embedder.js');
 const { getModel } = await import(base + 'embeddings/model-registry.js');
 if (workerData.mode === 'junk') {
   const replies = [];
@@ -129,6 +130,15 @@ if (workerData.mode === 'junk') {
   await new Promise((resolve) => parentPort.once('message', resolve));
   const outcome = await Promise.race([
     send(['b']).then(() => 'resolved', (err) => 'rejected: ' + err.message),
+    new Promise((resolve) => setTimeout(() => resolve('hung'), 1500)),
+  ]);
+  parentPort.postMessage({ outcome });
+} else if (workerData.mode === 'closed-early') {
+  watchEmbedPort(workerData.port);
+  parentPort.postMessage('watching');
+  await new Promise((resolve) => parentPort.once('message', resolve));
+  const outcome = await Promise.race([
+    portEmbedSend(workerData.port, 'jina-code')(['late']).then(() => 'resolved', (err) => 'rejected: ' + err.message),
     new Promise((resolve) => setTimeout(() => resolve('hung'), 1500)),
   ]);
   parentPort.postMessage({ outcome });
@@ -234,6 +244,42 @@ describe('a request that does not answer', () => {
         expect(r.timeouts).toBe(1);
     }, 120000);
 
+    test('the bound starts when the inference starts: a slow model load does not fail the request', () => {
+        const r = probe(`
+            const manager = new ModelManager({ requestTimeoutMs: 300 });
+            const first = await settle(manager.embed(jina, ['fast']));
+            await finish(manager, { ok: first.ok, error: first.error ?? null, timeouts: manager.stats().timeouts });
+        `, { STUB_LOAD_MS: '900' });
+        expect(r).toEqual({ ok: true, error: null, timeouts: 0 });
+    }, 120000);
+
+    test('two requests queued on a stuck worker count as one timeout', () => {
+        const r = probe(`
+            const manager = new ModelManager({ requestTimeoutMs: 300 });
+            const both = await Promise.all([settle(manager.embed(jina, ['SLOW'])), settle(manager.embed(jina, ['SLOW']))]);
+            await finish(manager, { both: both.map((b) => b.ok), timeouts: manager.stats().timeouts });
+        `);
+        expect(r).toEqual({ both: [false, false], timeouts: 1 });
+    }, 120000);
+
+    test('the replacement of a stuck worker starts only once the old thread has ended', () => {
+        const r = probe(`
+            const manager = new ModelManager({ requestTimeoutMs: 300, workerUrl });
+            const t0 = Date.now();
+            slowTerminate(700);
+            const stuck = settle(manager.embed(jina, ['SLOW']));
+            await sleep(450);
+            const next = await settle(manager.embed(jina, ['fast']));
+            await stuck;
+            restoreTerminate();
+            const starts = boots().map((b) => b.t - t0);
+            await finish(manager, { nextOk: next.ok, starts });
+        `);
+        expect(r.nextOk).toBe(true);
+        expect(r.starts).toHaveLength(2);
+        expect(r.starts[1]).toBeGreaterThanOrEqual(900);
+    }, 120000);
+
     test('an answer in time clears its timer', () => {
         const r = probe(`
             const manager = new ModelManager({ requestTimeoutMs: 400 });
@@ -242,6 +288,25 @@ describe('a request that does not answer', () => {
             await finish(manager, { workers: manager.stats().workers.length, timeouts: manager.stats().timeouts });
         `);
         expect(r).toEqual({ workers: 1, timeouts: 0 });
+    }, 120000);
+});
+
+describe('a port the daemon closes before it is first used', () => {
+    test('a send after the close rejects instead of hanging, once the isolate watches the port', () => {
+        const r = probe(`
+            ${ISOLATES}
+            const manager = new ModelManager();
+            const port = manager.connect();
+            const worker = new Worker(join(work, 'isolate.mjs'), { workerData: { base, mode: 'closed-early', port }, transferList: [port] });
+            await new Promise((resolve) => worker.once('message', resolve));
+            await manager.close();
+            await sleep(200);
+            worker.postMessage('go');
+            const answer = await new Promise((resolve) => worker.once('message', resolve));
+            await worker.terminate();
+            await finish(null, answer);
+        `);
+        expect(r.outcome).toBe('rejected: the daemon closed the embedding port');
     }, 120000);
 });
 
