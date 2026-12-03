@@ -32,6 +32,9 @@ export interface GitStatusInfo {
 export const GIT_BLOCK_TIMEOUT_MS = 10_000;
 const GIT_OPTIONS: Partial<SimpleGitOptions> = { timeout: { block: GIT_BLOCK_TIMEOUT_MS } };
 
+/** Longest a whole git status may take: the silence bound alone does not end a git that keeps writing or never settles. */
+export const GIT_STATUS_DEADLINE_MS = 10_000;
+
 /**
  * Check if a directory is inside a git repository (traverses parent dirs)
  */
@@ -45,9 +48,22 @@ export async function isGitRepo(projectPath: string): Promise<boolean> {
 
 /**
  * Get git status for all files in a project
- * Returns a map of relative file paths to their git status
+ * Returns a map of relative file paths to their git status.
+ * Past GIT_STATUS_DEADLINE_MS the project is reported as having no repository.
  */
 export async function getGitStatus(projectPath: string): Promise<GitStatusInfo> {
+    let timer: NodeJS.Timeout | undefined;
+    const givenUp = new Promise<GitStatusInfo>((resolve) => {
+        timer = setTimeout(() => resolve({ isGitRepo: false, hasRemote: false, fileStatuses: new Map() }), GIT_STATUS_DEADLINE_MS);
+    });
+    try {
+        return await Promise.race([readGitStatus(projectPath), givenUp]);
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+async function readGitStatus(projectPath: string): Promise<GitStatusInfo> {
     if (!await isGitRepo(projectPath)) {
         return {
             isGitRepo: false,

@@ -51,6 +51,7 @@ const INVENTORY = {
     'viewer/server.ts:fileWatcher': HOST_WORKER,
     'viewer/server.ts:servedProjectPath': HOST_WORKER,
     'viewer/server.ts:server': HOST_WORKER,
+    'viewer/server.ts:startQueue': HOST_WORKER,
     'viewer/server.ts:viewerDb': HOST_WORKER,
     'viewer/server.ts:viewerDbPath': HOST_WORKER,
     'viewer/server.ts:wsDropCounts': HOST_WORKER,

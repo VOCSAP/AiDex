@@ -11,7 +11,7 @@ import { openDatabase } from '../db/index.js';
 import { cliCommand } from '../commands/shared.js';
 import { LITERAL_COVERAGE_SCHEMA, LITERAL_RULE_ID, LITERAL_RULE_VERSION } from '../coverage/rule.js';
 import { LINE_RANGES_SCHEMA } from '../commands/init.js';
-import { startViewer, stopViewer } from '../viewer/index.js';
+import { startViewer, closeViewer } from '../viewer/index.js';
 import { PRODUCT_NAME, PRODUCT_NAME_LOWER, PRODUCT_VERSION, INDEX_DIR, TOOL_PREFIX } from '../constants.js';
 
 /**
@@ -2437,7 +2437,7 @@ async function handleViewer(args: Record<string, unknown>): Promise<{ content: A
     }
 
     if (action === 'close') {
-        const message = stopViewer();
+        const message = await closeViewer();
         return {
             content: [{ type: 'text', text: message }],
         };

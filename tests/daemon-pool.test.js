@@ -958,6 +958,7 @@ export async function startViewer(projectPath, initialTab, options) {
   return 'viewer stub';
 }
 export function stopViewer() { return 'viewer stub stopped'; }
+export async function closeViewer() { return 'viewer stub stopped'; }
 export function broadcastFocusTab() {}
 export function broadcastTaskUpdate() {}
 export function broadcastLogEntry() {}

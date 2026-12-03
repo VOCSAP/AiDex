@@ -15,7 +15,7 @@ import { spawn } from 'child_process';
 import path from 'path';
 import { existsSync, readFileSync, statSync } from 'fs';
 import chokidar, { FSWatcher } from 'chokidar';
-import { openDatabase, createQueries } from '../db/index.js';
+import { openDatabase } from '../db/index.js';
 import { update as updateIndex } from '../commands/update.js';
 import { getGitStatus, GitStatusInfo, GitFileStatus } from './git-status.js';
 import { isSupported as isSupportedByParser } from '../parser/index.js';
@@ -37,12 +37,12 @@ let wss: WebSocketServer | null = null;
 let fileWatcher: FSWatcher | null = null;
 let viewerDbPath: string | null = null;
 let viewerDb: ReturnType<typeof openDatabase> | null = null;
-// Resolved absolute path of the project the running viewer instance actually
-// serves. The viewer binds to a single port (3333) for the whole machine, so
-// a second agent calling startViewer() for a DIFFERENT project must be told
-// which project currently owns it instead of being misled into believing it
-// reached its own instance.
+// Resolved absolute path of the project the running viewer instance serves.
+// The viewer binds a single port, so a start for another project switches it.
 let servedProjectPath: string | null = null;
+// Starts run one at a time: two interleaved ones would each bind the port and
+// could leave a listening server that no later call can reach.
+let startQueue: Promise<unknown> = Promise.resolve();
 
 /**
  * Normalize a project path for comparison against `servedProjectPath`.
@@ -118,13 +118,18 @@ interface SessionChangeInfo {
     new: Set<string>;
 }
 
-export async function startViewer(projectPath: string, initialTab?: string, options?: { exitOnLastClientClose?: boolean }): Promise<string> {
+export function startViewer(projectPath: string, initialTab?: string, options?: { exitOnLastClientClose?: boolean }): Promise<string> {
+    const started = startQueue.then(() => openViewer(projectPath, initialTab, options));
+    startQueue = started.catch(() => undefined);
+    return started;
+}
+
+async function openViewer(projectPath: string, initialTab?: string, options?: { exitOnLastClientClose?: boolean }): Promise<string> {
     const hash = initialTab ? `#tab=${encodeURIComponent(initialTab)}` : '';
     const resolvedProjectPath = normalizeProjectPath(projectPath);
 
     // Check if already running — broadcast a focus message + reopen browser at the hash URL,
     // but only when the request targets the SAME project the viewer is currently serving.
-    // A viewer already bound to a different project must not be mistaken for "our" instance.
     if (server) {
         if (servedProjectPath === resolvedProjectPath) {
             if (initialTab) {
@@ -133,15 +138,12 @@ export async function startViewer(projectPath: string, initialTab?: string, opti
             }
             return `Viewer already running at http://localhost:${PORT}${hash}`;
         }
-        return `Viewer is already serving a different project (${servedProjectPath ?? 'unknown'}) at http://localhost:${PORT}. ` +
-            `Stop the process serving it first (a CLI viewer stops when its last browser tab closes), then open ${resolvedProjectPath}.`;
     }
 
     const dbPath = path.join(projectPath, INDEX_DIR, 'index.db');
-    viewerDbPath = dbPath;
-    viewerDb = openDatabase(dbPath, true); // readonly for queries
-    const sqlite = viewerDb.getDb();
-    const queries = createQueries(viewerDb);
+    // Opened before a running viewer is dropped: an index that cannot be opened leaves it serving.
+    const projectDb = openDatabase(dbPath, true); // readonly for queries
+    const sqlite = projectDb.getDb();
     const projectRoot = path.resolve(projectPath);
     const absoluteProjectPath = path.resolve(projectPath); // For updateIndex
 
@@ -167,12 +169,21 @@ export async function startViewer(projectPath: string, initialTab?: string, opti
             cachedGitInfo.hasRemote ? 'with-remote' : 'no-remote',
             cachedGitInfo.fileStatuses.size, 'files with status');
     };
-    await refreshGitStatus(true); // force on startup
+    try {
+        await refreshGitStatus(true); // force on startup
+    } catch (err) {
+        projectDb.close();
+        throw err;
+    }
 
+    stopViewer(); // drops the viewer of another project, if one is running
+    viewerDbPath = dbPath;
+    viewerDb = projectDb;
     const app = express();
     server = createServer(app);
     servedProjectPath = resolvedProjectPath;
-    wss = new WebSocketServer({ server });
+    const socketServer = new WebSocketServer({ server });
+    wss = socketServer;
 
     // Swallow ws errors that bubble up from the attached HTTP server (e.g. EADDRINUSE).
     // The HTTP server's own 'error' handler below resolves the start-promise with a
@@ -189,7 +200,7 @@ export async function startViewer(projectPath: string, initialTab?: string, opti
     const pendingChanges: Set<string> = new Set();  // Files changed since last broadcast
 
     const broadcastTreeUpdate = async () => {
-        if (!wss) return;
+        if (wss !== socketServer) return; // closed or switched since this was scheduled
 
         // Re-index changed files before refreshing the tree.
         // Snapshot + clear first so new events during async processing aren't lost.
@@ -228,7 +239,7 @@ export async function startViewer(projectPath: string, initialTab?: string, opti
         const refreshPayload = JSON.stringify({ type: 'refresh', codeTree, allTree });
         let sent = 0;
         let dropped = 0;
-        wss.clients.forEach((client) => {
+        socketServer.clients.forEach((client) => {
             if (client.readyState !== WebSocket.OPEN) return;
             if (client.bufferedAmount > WS_BACKPRESSURE_BYTES) {
                 const n = (wsDropCounts.get(client) ?? 0) + 1;
@@ -317,7 +328,15 @@ export async function startViewer(projectPath: string, initialTab?: string, opti
     });
 
     // WebSocket handling
-    wss.on('connection', (ws: WebSocket) => {
+    wss.on('connection', (ws: WebSocket, request) => {
+        // A page names the project it was served for. Another one, or none, is a page
+        // left over from before a switch: it must reload.
+        const pageProject = new URL(request.url ?? '/', 'http://localhost').searchParams.get('project');
+        if (pageProject === null || normalizeProjectPath(pageProject) !== resolvedProjectPath) {
+            ws.send(JSON.stringify({ type: 'projectChanged' }));
+            ws.close();
+            return;
+        }
         console.error('[Viewer] Client connected');
 
         // If a focus-tab request is pending in global.db (e.g. user just ran
@@ -509,10 +528,10 @@ export async function startViewer(projectPath: string, initialTab?: string, opti
             // Auto-shutdown when the last browser tab closes (CLI mode).
             // Browsers send a close frame immediately on tab close, so we add a small
             // grace period to allow page reloads (which momentarily drop the connection).
-            if (options?.exitOnLastClientClose && wss) {
+            if (options?.exitOnLastClientClose) {
                 setTimeout(() => {
-                    if (!wss) return;
-                    const remaining = Array.from(wss.clients).filter(
+                    if (wss !== socketServer) return;
+                    const remaining = Array.from(socketServer.clients).filter(
                         c => c.readyState === WebSocket.OPEN || c.readyState === WebSocket.CONNECTING
                     ).length;
                     if (remaining === 0) {
@@ -720,6 +739,11 @@ export function broadcastPanelClear(id?: string): void {
     });
 }
 
+/** Closes the viewer once the starts asked before this call are over. */
+export function closeViewer(): Promise<string> {
+    return startQueue.then(stopViewer);
+}
+
 export function stopViewer(): string {
     if (server) {
         // Null out module state FIRST, close() calls second. If any close() below throws,
@@ -738,6 +762,7 @@ export function stopViewer(): string {
         servedProjectPath = null;
 
         closingWatcher?.close();
+        closingWss?.clients.forEach((client) => client.terminate());
         closingWss?.close();
         closingDb?.close();
         closingServer.close();
@@ -2449,10 +2474,11 @@ function getViewerHTML(projectPath: string): string {
     </div>
 
     <script>
-        let ws = new WebSocket('ws://localhost:${PORT}');
         // Normalised to forward-slashes so the comparison with global.db
         // project paths (always forward-slash) works on Windows too.
         const CURRENT_PROJECT_PATH = ${JSON.stringify(path.resolve(projectPath).replace(/\\/g, '/'))};
+        const WS_URL = 'ws://localhost:${PORT}/?project=' + encodeURIComponent(CURRENT_PROJECT_PATH);
+        let ws = new WebSocket(WS_URL);
         // When the active file is a cross-project read (from a global search
         // hit), this holds the foreign project's path so re-reads triggered by
         // tab-switches keep using the same project context.
@@ -2503,7 +2529,7 @@ function getViewerHTML(projectPath: string): string {
         ws.onclose = () => {
             console.log('WebSocket closed — reconnecting in 2s...');
             setTimeout(() => {
-                const newWs = new WebSocket('ws://localhost:${PORT}');
+                const newWs = new WebSocket(WS_URL);
                 newWs.onopen = ws.onopen;
                 newWs.onclose = ws.onclose;
                 newWs.onmessage = ws.onmessage;
@@ -2518,7 +2544,9 @@ function getViewerHTML(projectPath: string): string {
             const msg = JSON.parse(event.data);
             console.log('📨 Received:', msg.type, msg);
 
-            if (msg.type === 'tree') {
+            if (msg.type === 'projectChanged') {
+                location.reload();
+            } else if (msg.type === 'tree') {
                 // Cache the tree for the mode
                 if (msg.mode === 'code') cachedCodeTree = msg.data;
                 else cachedAllTree = msg.data;
