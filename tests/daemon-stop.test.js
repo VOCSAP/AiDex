@@ -203,6 +203,18 @@ describe('the records of stopping daemons', () => {
         expect(r.left).toBe(false);
     }, 60000);
 
+    test('stop --force removes the record of a daemon that is gone, and terminates nothing', () => {
+        const r = probe(`
+            const gone = spawn(process.execPath, ['-e', '']);
+            await new Promise((resolve) => gone.once('exit', resolve));
+            const path = record(gone.pid, 9);
+            const answer = cli('stop', '--force');
+            console.log('PROBE_RESULT ' + JSON.stringify({ answer, left: existsSync(path) }));
+        `);
+        expect(r.answer).toEqual({ status: 1, out: '', err: 'no state file: the daemon is not running\n' });
+        expect(r.left).toBe(false);
+    }, 60000);
+
     // A process that accepts connections and never answers, recorded as a stopping
     // daemon that started `offsetMs` away from its real start.
     const mute = (offsetMs, commands) => probe(`
