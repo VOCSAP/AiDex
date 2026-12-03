@@ -116,14 +116,16 @@ export class FrameClient {
         this.waiters = [];
         this.closedFlag = false;
         this.closeWaiters = [];
+        this.pendingRpc = new Map();
         socket.on('data', (chunk) => {
             this.buffer = Buffer.concat([this.buffer, chunk]);
             for (;;) {
                 if (this.buffer.length < 4) break;
                 const length = this.buffer.readUInt32LE(0);
                 if (this.buffer.length < 4 + length) break;
-                this.frames.push({ type: this.buffer[4], payload: this.buffer.subarray(5, 4 + length) });
+                const frame = { type: this.buffer[4], payload: this.buffer.subarray(5, 4 + length) };
                 this.buffer = this.buffer.subarray(4 + length);
+                if (!this.claimRpc(frame)) this.frames.push(frame);
             }
             this.pump();
         });
@@ -131,7 +133,46 @@ export class FrameClient {
         socket.on('close', () => {
             this.closedFlag = true;
             this.closeWaiters.splice(0).forEach((w) => w());
+            for (const pending of [...this.pendingRpc.values()]) pending.reject(new Error('connection closed while waiting for a response'));
             this.pump();
+        });
+    }
+
+    /**
+     * Hands an MCP response to the rpc() call waiting for its id. Only ids an
+     * rpc() registered are taken: every other frame stays in the next() queue,
+     * so tests that send raw requests and read next() see what they saw before.
+     */
+    claimRpc(frame) {
+        if (frame.type !== TYPE.MCP || this.pendingRpc.size === 0) return false;
+        let body;
+        try {
+            body = JSON.parse(frame.payload.toString('utf-8'));
+        } catch {
+            return false;
+        }
+        const pending = this.pendingRpc.get(body?.id);
+        if (!pending) return false;
+        pending.resolve(body);
+        return true;
+    }
+
+    /**
+     * Waits for the response with this id; call it before the request is sent.
+     * Throws synchronously when the id is already pending or the connection is
+     * closed, so the caller never sends a request nobody will collect.
+     */
+    awaitRpc(id, ms) {
+        if (this.pendingRpc.has(id)) throw new Error(`an rpc with id ${id} is already pending on this connection`);
+        if (this.closedFlag) throw new Error('connection closed while waiting for a response');
+        return new Promise((resolve, reject) => {
+            const settle = (fn) => (value) => {
+                clearTimeout(timer);
+                this.pendingRpc.delete(id);
+                fn(value);
+            };
+            const timer = setTimeout(settle(reject), ms, new Error(`no response to rpc ${id} within ${ms} ms`));
+            this.pendingRpc.set(id, { resolve: settle(resolve), reject: settle(reject) });
         });
     }
 
@@ -262,14 +303,9 @@ export async function control(daemon, op, { key = daemon.key } = {}) {
 
 /** One JSON-RPC request over a session; resolves with the matching response. */
 export async function rpc(client, message, ms = 10000) {
+    const response = client.awaitRpc(message.id, ms);
     client.sendJson(TYPE.MCP, { jsonrpc: '2.0', ...message });
-    for (;;) {
-        const frame = await client.next(ms);
-        if (!frame) throw new Error('connection closed while waiting for a response');
-        if (frame.type !== TYPE.MCP) continue;
-        const body = JSON.parse(frame.payload.toString('utf-8'));
-        if (body.id === message.id) return body;
-    }
+    return response;
 }
 
 export const INITIALIZE = (id) => ({
