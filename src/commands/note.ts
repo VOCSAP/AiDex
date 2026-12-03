@@ -13,6 +13,7 @@
 
 import { openDatabase } from '../db/index.js';
 import { validateIndex, noIndexError } from './shared.js';
+import { startBackgroundWrite } from './background-tasks.js';
 
 // ============================================================
 // Types
@@ -183,7 +184,7 @@ export function note(params: NoteParams): NoteResult {
     } finally {
         db.close();
         if (isWriteAction) {
-            void notifyEmbeddingsNoteChanged(projectPath);
+            startBackgroundWrite(() => notifyEmbeddingsNoteChanged(projectPath));
         }
     }
 }

@@ -23,7 +23,7 @@ import type {
     SourceKind,
     SourceType,
 } from './index.js';
-import { createEmbedder, type Embedder } from './embedder.js';
+import { getEmbedder } from './embedder.js';
 import { getModel } from './model-registry.js';
 import { getLlm } from '../llm/index.js';
 import { readLlmSendCode } from '../llm/config.js';
@@ -51,16 +51,6 @@ const SEMANTIC_FETCH_FACTOR = 3; // pull 3x more candidates than k for filtering
 // KNN deterministic across user-facing `k` values; the JS slice does the
 // final trimming.
 const SEMANTIC_FETCH_FLOOR = 60;
-
-let _embedderCache: { modelId: string; embedder: Embedder } | null = null;
-
-async function getQueryEmbedder(modelId: string): Promise<Embedder> {
-    if (_embedderCache && _embedderCache.modelId === modelId) return _embedderCache.embedder;
-    if (_embedderCache) await _embedderCache.embedder.dispose();
-    const embedder = await createEmbedder(getModel(modelId));
-    _embedderCache = { modelId, embedder };
-    return embedder;
-}
 
 export async function runSearch(opts: SearchOptions): Promise<SearchHit[]> {
     const r = await runSearchWithTelemetry(opts);
@@ -227,7 +217,14 @@ async function maybeRerank(
         telemetry.lastError = err instanceof Error ? err.message : String(err);
         return hits;
     }
-    if (!r.invoked) return hits;
+    // A dedicated-reranker failure is swallowed inside the pipeline (it keeps
+    // the RRF order rather than paying for a second pass), so it surfaces as
+    // invoked=false rather than a throw. Mark it failed here or the telemetry
+    // would report a success the reranker never delivered.
+    if (!r.invoked) {
+        telemetry.rerankFailed = true;
+        return hits;
+    }
 
     const byId = new Map(candidates.map((c, i) => [c.id, hits[i]]));
     const reordered: SearchHit[] = [];
@@ -325,7 +322,7 @@ async function runSemantic(
     projectIds: number[],
     candidateCount: number
 ): Promise<SearchHit[]> {
-    const embedder = await getQueryEmbedder(modelId);
+    const embedder = await getEmbedder(getModel(modelId));
     const [vec] = await embedder.embed([opts.query]);
     const buf = Buffer.from(vec.buffer, vec.byteOffset, vec.byteLength);
 

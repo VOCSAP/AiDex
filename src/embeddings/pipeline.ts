@@ -12,24 +12,20 @@ import { minimatch } from 'minimatch';
 
 const MAX_EMBED_FILE_BYTES = 25 * 1024; // 25 KB — larger files risk ONNX OOM
 
-const fileSizeCache = new Map<string, number>();
-function getFileSize(absPath: string): number {
-    const cached = fileSizeCache.get(absPath);
-    if (cached !== undefined) return cached;
+export function getFileSize(absPath: string): number {
     try {
-        const size = statSync(absPath).size;
-        fileSizeCache.set(absPath, size);
-        return size;
+        return statSync(absPath).size;
     } catch {
         return 0;
     }
 }
 
 import { readAidexEmbedIgnore } from '../commands/init.js';
+import { cliCommand } from '../commands/shared.js';
 import { chunkCode } from './chunker.js';
 import { chunkMarkdown } from './chunker-docs.js';
 import { chunkNote, chunkTask, chunkTaskLog } from './chunker-workspace.js';
-import { createEmbedder, type Embedder } from './embedder.js';
+import { getEmbedder, type Embedder } from './embedder.js';
 import { DEFAULT_MODEL_ID, getModel } from './model-registry.js';
 import { runSearch, runSearchWithTelemetry } from './search.js';
 import {
@@ -118,16 +114,7 @@ function dedupeWrites(writes: EmbeddingWrite[]): EmbeddingWrite[] {
 
 class RealEmbeddings implements EmbeddingsModule {
     private schemaReady = false;
-    private embedder: Embedder | null = null;
     private embedderModelId: string | null = null;
-    /**
-     * In-flight load of the embedder. When several indexProject() calls run
-     * concurrently and the model isn't loaded yet, every caller would otherwise
-     * race past the `this.embedder == null` check and start its own
-     * createEmbedder() — yielding N copies of the ~7 GB ONNX model in RAM.
-     * We share the load Promise so only the first caller actually starts it.
-     */
-    private embedderLoad: Promise<Embedder> | null = null;
 
     private ensureSchema(): void {
         if (!this.schemaReady) {
@@ -137,26 +124,9 @@ class RealEmbeddings implements EmbeddingsModule {
     }
 
     private async getEmbedder(modelId: string): Promise<Embedder> {
-        if (this.embedder && this.embedderModelId === modelId) return this.embedder;
-        if (this.embedderLoad) return this.embedderLoad;
-
-        this.embedderLoad = (async () => {
-            if (this.embedder) {
-                await this.embedder.dispose();
-                this.embedder = null;
-            }
-            const model = getModel(modelId);
-            const e = await createEmbedder(model);
-            this.embedder = e;
-            this.embedderModelId = modelId;
-            return e;
-        })();
-
-        try {
-            return await this.embedderLoad;
-        } finally {
-            this.embedderLoad = null;
-        }
+        const embedder = await getEmbedder(getModel(modelId));
+        this.embedderModelId = modelId;
+        return embedder;
     }
 
     isEnabled(projectPath: string): boolean {
@@ -183,15 +153,14 @@ class RealEmbeddings implements EmbeddingsModule {
         const project = getProjectInfo(projectPath);
         if (!project) {
             throw new Error(
-                `Project not enabled: ${projectPath}. Call enable() first ` +
-                    `(or pass embeddings:true / aidex_global_init).`
+                `Project not enabled: ${projectPath}. Call enable() first.`
             );
         }
 
         const handle = openProjectIndexDb(projectPath);
         if (!handle) {
             throw new Error(
-                `No index.db at ${projectPath}/.aidex. Run aidex_init first.`
+                `No index.db at ${projectPath}/.aidex. Index it first: ${cliCommand('init', [projectPath])}`
             );
         }
 

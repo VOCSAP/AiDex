@@ -10,7 +10,7 @@
   },
   "type": "module",
   "scripts": {
-    "build": "tsc && npm run copy-assets",
+    "build": "tsc && npm run copy-assets && node scripts/write-build-id.mjs",
     "copy-assets": "node -e \"const fs=require('fs');fs.cpSync('src/db/schema.sql','build/db/schema.sql');fs.cpSync('src/db/global-schema.sql','build/db/global-schema.sql');fs.cpSync('src/embeddings/schema.sql','build/embeddings/schema.sql')\"",
     "watch": "tsc --watch",
     "start": "node build/index.js",
@@ -99,6 +99,9 @@
     "rimraf": "^5.0.0",
     "ts-jest": "^29.0.0",
     "typescript": "^5.0.0"
+  },
+  "overrides": {
+    "protobufjs": "^7.5.8"
   },
   "engines": {
     "node": ">=20.0.0"

@@ -9,13 +9,13 @@
  */
 
 import express from 'express';
-import { createServer } from 'http';
+import { createServer, type IncomingMessage } from 'http';
 import { WebSocketServer, WebSocket } from 'ws';
 import { spawn } from 'child_process';
 import path from 'path';
 import { existsSync, readFileSync, statSync } from 'fs';
 import chokidar, { FSWatcher } from 'chokidar';
-import { openDatabase, createQueries } from '../db/index.js';
+import { openDatabase } from '../db/index.js';
 import { update as updateIndex } from '../commands/update.js';
 import { getGitStatus, GitStatusInfo, GitFileStatus } from './git-status.js';
 import { isSupported as isSupportedByParser } from '../parser/index.js';
@@ -24,6 +24,23 @@ import { DEFAULT_EXCLUDED_DIRS } from '../commands/global/global-init.js';
 import Database from 'better-sqlite3';
 
 const PORT = 3333;
+
+// The viewer has no authentication: it answers only requests addressed to it by
+// a loopback name, and websockets opened by its own pages. A page of another
+// site names itself in Origin, and in Host when it rebinds DNS to this machine.
+function isOwnHost(host: string | undefined): boolean {
+    return host === `localhost:${PORT}` || host === `127.0.0.1:${PORT}`;
+}
+
+function isOwnOrigin(origin: string): boolean {
+    return origin === `http://localhost:${PORT}` || origin === `http://127.0.0.1:${PORT}`;
+}
+
+// An image or a link of another site reaches the viewer under its loopback name
+// and without Origin; the browser still reports that site in Sec-Fetch-Site.
+function isOwnFetch(site: string | string[] | undefined): boolean {
+    return site === undefined || site === 'same-origin' || site === 'none';
+}
 
 // Per-client send-queue cap. Above this, broadcast frames are dropped rather
 // than buffered. Without this guard ws's internal queue grows without bound
@@ -37,6 +54,27 @@ let wss: WebSocketServer | null = null;
 let fileWatcher: FSWatcher | null = null;
 let viewerDbPath: string | null = null;
 let viewerDb: ReturnType<typeof openDatabase> | null = null;
+// Resolved absolute path of the project the running viewer instance serves.
+// The viewer binds a single port, so a start for another project switches it.
+let servedProjectPath: string | null = null;
+// Starts run one at a time: two interleaved ones would each bind the port and
+// could leave a listening server that no later call can reach.
+let startQueue: Promise<unknown> = Promise.resolve();
+
+/**
+ * Normalize a project path for comparison against `servedProjectPath`.
+ * `path.resolve()` alone folds separators, `..` and trailing slashes but NOT
+ * casing — on Windows (case-insensitive filesystem) `D:/x` and `d:/x` resolve
+ * to two different strings, which would falsely treat the same project as a
+ * mismatch. Fold to lowercase on win32 only.
+ * Known residual (accepted): does not resolve UNC-vs-drive-letter aliasing,
+ * junctions or symlinks — `fs.realpathSync.native` would cover those but
+ * touches disk and throws on a path that doesn't exist yet, not worth it here.
+ */
+function normalizeProjectPath(p: string): string {
+    const resolved = path.resolve(p);
+    return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
 
 interface ViewerMessage {
     type:
@@ -69,6 +107,7 @@ interface ViewerMessage {
     payload?: {
         enableEmbeddings?: boolean;
         embeddingModel?: string;
+        embeddingTimeoutMinutes?: number;
         llmEndpoint?: string | null;
         llmModel?: string | null;
         llmApiKey?: string | null;
@@ -96,23 +135,32 @@ interface SessionChangeInfo {
     new: Set<string>;
 }
 
-export async function startViewer(projectPath: string, initialTab?: string, options?: { exitOnLastClientClose?: boolean }): Promise<string> {
-    const hash = initialTab ? `#tab=${encodeURIComponent(initialTab)}` : '';
+export function startViewer(projectPath: string, initialTab?: string, options?: { exitOnLastClientClose?: boolean }): Promise<string> {
+    const started = startQueue.then(() => openViewer(projectPath, initialTab, options));
+    startQueue = started.catch(() => undefined);
+    return started;
+}
 
-    // Check if already running — broadcast a focus message + reopen browser at the hash URL.
+async function openViewer(projectPath: string, initialTab?: string, options?: { exitOnLastClientClose?: boolean }): Promise<string> {
+    const hash = initialTab ? `#tab=${encodeURIComponent(initialTab)}` : '';
+    const resolvedProjectPath = normalizeProjectPath(projectPath);
+
+    // Check if already running — broadcast a focus message + reopen browser at the hash URL,
+    // but only when the request targets the SAME project the viewer is currently serving.
     if (server) {
-        if (initialTab) {
-            broadcastFocusTab(initialTab);
-            try { openBrowser(`http://localhost:${PORT}${hash}`); } catch { /* ignore */ }
+        if (servedProjectPath === resolvedProjectPath) {
+            if (initialTab) {
+                broadcastFocusTab(initialTab);
+                try { openBrowser(`http://localhost:${PORT}${hash}`); } catch { /* ignore */ }
+            }
+            return `Viewer already running at http://localhost:${PORT}${hash}`;
         }
-        return `Viewer already running at http://localhost:${PORT}${hash}`;
     }
 
     const dbPath = path.join(projectPath, INDEX_DIR, 'index.db');
-    viewerDbPath = dbPath;
-    viewerDb = openDatabase(dbPath, true); // readonly for queries
-    const sqlite = viewerDb.getDb();
-    const queries = createQueries(viewerDb);
+    // Opened before a running viewer is dropped: an index that cannot be opened leaves it serving.
+    const projectDb = openDatabase(dbPath, true); // readonly for queries
+    const sqlite = projectDb.getDb();
     const projectRoot = path.resolve(projectPath);
     const absoluteProjectPath = path.resolve(projectPath); // For updateIndex
 
@@ -138,11 +186,35 @@ export async function startViewer(projectPath: string, initialTab?: string, opti
             cachedGitInfo.hasRemote ? 'with-remote' : 'no-remote',
             cachedGitInfo.fileStatuses.size, 'files with status');
     };
-    await refreshGitStatus(true); // force on startup
+    try {
+        await refreshGitStatus(true); // force on startup
+    } catch (err) {
+        projectDb.close();
+        throw err;
+    }
 
+    stopViewer(); // drops the viewer of another project, if one is running
+    viewerDbPath = dbPath;
+    viewerDb = projectDb;
     const app = express();
+    app.use((req, res, next) => {
+        if (!isOwnHost(req.headers.host) || !isOwnFetch(req.headers['sec-fetch-site'])) {
+            res.status(403).end();
+            return;
+        }
+        next();
+    });
     server = createServer(app);
-    wss = new WebSocketServer({ server });
+    servedProjectPath = resolvedProjectPath;
+    const socketServer = new WebSocketServer({
+        server,
+        // A browser always names the page opening a websocket; only local programs send no Origin.
+        verifyClient: (info: { origin: string | undefined; req: IncomingMessage }, done: (ok: boolean, code: number) => void) => done(
+            isOwnHost(info.req.headers.host) && (info.origin === undefined || isOwnOrigin(info.origin)),
+            403,
+        ),
+    });
+    wss = socketServer;
 
     // Swallow ws errors that bubble up from the attached HTTP server (e.g. EADDRINUSE).
     // The HTTP server's own 'error' handler below resolves the start-promise with a
@@ -159,7 +231,7 @@ export async function startViewer(projectPath: string, initialTab?: string, opti
     const pendingChanges: Set<string> = new Set();  // Files changed since last broadcast
 
     const broadcastTreeUpdate = async () => {
-        if (!wss) return;
+        if (wss !== socketServer) return; // closed or switched since this was scheduled
 
         // Re-index changed files before refreshing the tree.
         // Snapshot + clear first so new events during async processing aren't lost.
@@ -198,7 +270,7 @@ export async function startViewer(projectPath: string, initialTab?: string, opti
         const refreshPayload = JSON.stringify({ type: 'refresh', codeTree, allTree });
         let sent = 0;
         let dropped = 0;
-        wss.clients.forEach((client) => {
+        socketServer.clients.forEach((client) => {
             if (client.readyState !== WebSocket.OPEN) return;
             if (client.bufferedAmount > WS_BACKPRESSURE_BYTES) {
                 const n = (wsDropCounts.get(client) ?? 0) + 1;
@@ -287,7 +359,15 @@ export async function startViewer(projectPath: string, initialTab?: string, opti
     });
 
     // WebSocket handling
-    wss.on('connection', (ws: WebSocket) => {
+    wss.on('connection', (ws: WebSocket, request) => {
+        // A page names the project it was served for. Another one, or none, is a page
+        // left over from before a switch: it must reload.
+        const pageProject = new URL(request.url ?? '/', 'http://localhost').searchParams.get('project');
+        if (pageProject === null || normalizeProjectPath(pageProject) !== resolvedProjectPath) {
+            ws.send(JSON.stringify({ type: 'projectChanged' }));
+            ws.close();
+            return;
+        }
         console.error('[Viewer] Client connected');
 
         // If a focus-tab request is pending in global.db (e.g. user just ran
@@ -479,10 +559,10 @@ export async function startViewer(projectPath: string, initialTab?: string, opti
             // Auto-shutdown when the last browser tab closes (CLI mode).
             // Browsers send a close frame immediately on tab close, so we add a small
             // grace period to allow page reloads (which momentarily drop the connection).
-            if (options?.exitOnLastClientClose && wss) {
+            if (options?.exitOnLastClientClose) {
                 setTimeout(() => {
-                    if (!wss) return;
-                    const remaining = Array.from(wss.clients).filter(
+                    if (wss !== socketServer) return;
+                    const remaining = Array.from(socketServer.clients).filter(
                         c => c.readyState === WebSocket.OPEN || c.readyState === WebSocket.CONNECTING
                     ).length;
                     if (remaining === 0) {
@@ -516,8 +596,18 @@ export async function startViewer(projectPath: string, initialTab?: string, opti
             if (err.code === 'EADDRINUSE') {
                 const url = `http://localhost:${PORT}${hash}`;
                 try { openBrowser(url); } catch { /* ignore */ }
+                // This process's `server` object never actually bound to the port — another
+                // process (or an earlier stale instance) owns it. Reset all module state via
+                // stopViewer() so the NEXT startViewer() call in this process re-evaluates
+                // from scratch instead of forever hitting the "already running" branch for
+                // a server object that was never live.
+                try { stopViewer(); } catch { /* ignore */ }
                 resolve(`Port ${PORT} already in use - opened browser at existing viewer (${url})`);
             } else {
+                // Non-EADDRINUSE listen failure (EACCES, a reserved port range, ...): this
+                // process's `server` never bound either. Reset state the same way, so a
+                // later startViewer() call doesn't report a stale "already serving" project.
+                try { stopViewer(); } catch { /* ignore */ }
                 reject(err);
             }
         });
@@ -680,20 +770,58 @@ export function broadcastPanelClear(id?: string): void {
     });
 }
 
+/** Closes the viewer once the starts asked before this call are over. */
+export function closeViewer(): Promise<string> {
+    return startQueue.then(stopViewer);
+}
+
 export function stopViewer(): string {
     if (server) {
-        fileWatcher?.close();
+        // Null out module state FIRST, close() calls second. If any close() below throws,
+        // a caller wrapping stopViewer() in try/catch (startViewer's EADDRINUSE/reject
+        // branches) must not be left with stale server/servedProjectPath pointing at a
+        // dead instance.
+        const closingWatcher = fileWatcher;
+        const closingWss = wss;
+        const closingDb = viewerDb;
+        const closingServer = server;
         fileWatcher = null;
-        wss?.close();
-        viewerDb?.close();
+        wss = null;
         viewerDb = null;
         viewerDbPath = null;
-        server.close();
         server = null;
-        wss = null;
+        servedProjectPath = null;
+
+        closingWatcher?.close();
+        closingWss?.clients.forEach((client) => client.terminate());
+        closingWss?.close();
+        closingDb?.close();
+        closingServer.close();
         return 'Viewer stopped';
     }
     return 'Viewer was not running';
+}
+
+/**
+ * True when a viewer instance is running AND currently serving the given
+ * project path. Callers that broadcast UI side effects (focus a tab, mark a
+ * version banner seen) must check this first — the viewer is a single
+ * machine-wide instance, so it may well be serving a DIFFERENT project than
+ * the one the caller has in hand.
+ */
+export function isViewerServingProject(projectPath: string): boolean {
+    return server !== null && servedProjectPath === normalizeProjectPath(projectPath);
+}
+
+/**
+ * True when a viewer instance is running in THIS process, regardless of
+ * which project it serves. Distinguishes "I know it's a different project"
+ * from "I don't know, no viewer here" — the latter is the normal case in a
+ * multi-process deployment (each MCP server is its own process) and must
+ * NOT be treated as "serving a different project".
+ */
+export function isViewerRunning(): boolean {
+    return server !== null;
 }
 
 function openBrowser(url: string) {
@@ -2377,10 +2505,11 @@ function getViewerHTML(projectPath: string): string {
     </div>
 
     <script>
-        let ws = new WebSocket('ws://localhost:${PORT}');
         // Normalised to forward-slashes so the comparison with global.db
         // project paths (always forward-slash) works on Windows too.
         const CURRENT_PROJECT_PATH = ${JSON.stringify(path.resolve(projectPath).replace(/\\/g, '/'))};
+        const WS_URL = 'ws://localhost:${PORT}/?project=' + encodeURIComponent(CURRENT_PROJECT_PATH);
+        let ws = new WebSocket(WS_URL);
         // When the active file is a cross-project read (from a global search
         // hit), this holds the foreign project's path so re-reads triggered by
         // tab-switches keep using the same project context.
@@ -2431,7 +2560,7 @@ function getViewerHTML(projectPath: string): string {
         ws.onclose = () => {
             console.log('WebSocket closed — reconnecting in 2s...');
             setTimeout(() => {
-                const newWs = new WebSocket('ws://localhost:${PORT}');
+                const newWs = new WebSocket(WS_URL);
                 newWs.onopen = ws.onopen;
                 newWs.onclose = ws.onclose;
                 newWs.onmessage = ws.onmessage;
@@ -2446,7 +2575,9 @@ function getViewerHTML(projectPath: string): string {
             const msg = JSON.parse(event.data);
             console.log('📨 Received:', msg.type, msg);
 
-            if (msg.type === 'tree') {
+            if (msg.type === 'projectChanged') {
+                location.reload();
+            } else if (msg.type === 'tree') {
                 // Cache the tree for the mode
                 if (msg.mode === 'code') cachedCodeTree = msg.data;
                 else cachedAllTree = msg.data;
@@ -4201,6 +4332,7 @@ function getViewerHTML(projectPath: string): string {
             // becomes visible (form.apiKeyInput is the user's *pending* input).
             if (success && settingsState.form) {
                 settingsState.form.apiKeyInput = '';
+                settingsState.form.rerankerKeyInput = '';
             }
             render();
             setTimeout(() => {
@@ -4233,8 +4365,13 @@ function getViewerHTML(projectPath: string): string {
                 apiKeyVisible: false,     // toggle for show/hide button
                 sendCode: !!llm.sendCode,
                 llmEnabled: !!llm.enabled,
+                rerankerEnabled: !!(llm.reranker && llm.reranker.enabled),
+                rerankerEndpoint: (llm.reranker && llm.reranker.endpoint) || '',
+                rerankerModel: (llm.reranker && llm.reranker.model) || '',
+                rerankerKeyInput: '',     // user's pending input (stored key never echoed)
                 enableEmbeddings: !!data.embeddings.enabled,
                 embeddingModel: data.embeddings.modelId || (data.embeddings.availableModels[0] && data.embeddings.availableModels[0].id) || 'jina-code',
+                embeddingTimeoutMinutes: data.embeddings.timeoutMinutes,
                 modelDropdownOpen: false, // custom dropdown state
             };
         }
@@ -4322,6 +4459,10 @@ function getViewerHTML(projectPath: string): string {
                       '<span class="label-help">Indexing takes ~30s per project. Adds ~10 MB to <code>~/.aidex/global.db</code>. ' + cachedHint + '</span>' +
                     '</div>' +
                   '</label>' +
+                  '<div class="settings-row">' +
+                    '<label for="embTimeout">Worker timeout (minutes)</label>' +
+                    '<input type="number" id="embTimeout" min="0.001" step="any" value="' + escapeAttr(String(form.embeddingTimeoutMinutes)) + '">' +
+                  '</div>' +
                   (form.enableEmbeddings
                     ? '<div class="settings-row">' +
                         '<label for="embModel">Model</label>' +
@@ -4371,6 +4512,30 @@ function getViewerHTML(projectPath: string): string {
                           '<span class="label-help"><strong>Default: OFF.</strong> When off, only your query and metadata (file paths, names) leave the box. When on, snippets of method bodies and doc sections are sent during reranking — better results, but only for non-confidential projects.</span>' +
                         '</div>' +
                       '</label>' +
+
+                      // Dedicated reranker sub-toggle — replaces LLM-as-judge reranking.
+                      '<label class="settings-toggle" style="margin-top:14px;">' +
+                        '<input type="checkbox" id="rerankerEnabled"' + (form.rerankerEnabled ? ' checked' : '') + '>' +
+                        '<div>' +
+                          '<span class="label-main">Use a dedicated reranker (cross-encoder)</span>' +
+                          '<span class="label-help">Scores results with a rerank API instead of asking the chat LLM to sort them — more accurate and faster. Works with LiteLLM <code>/rerank</code>, llama.cpp <code>/v1/rerank</code>, TEI. The LLM above still handles query translation &amp; expansion. If the endpoint is down, search falls back to the un-reranked order.</span>' +
+                        '</div>' +
+                      '</label>' +
+                      (form.rerankerEnabled
+                        ? '<div class="settings-row">' +
+                            '<label for="rerankerEndpoint">Rerank URL</label>' +
+                            '<input type="text" id="rerankerEndpoint" value="' + escapeAttr(form.rerankerEndpoint) + '" placeholder="http://localhost:4000/rerank">' +
+                          '</div>' +
+                          '<div class="settings-row">' +
+                            '<label for="rerankerModel">Model</label>' +
+                            '<input type="text" id="rerankerModel" autocomplete="off" value="' + escapeAttr(form.rerankerModel) + '" placeholder="bge-reranker-v2-m3 (optional)">' +
+                          '</div>' +
+                          '<div class="settings-row">' +
+                            '<label for="rerankerKey">API Key</label>' +
+                            '<input type="password" id="rerankerKey" value="' + escapeAttr(form.rerankerKeyInput) + '" placeholder="' + ((llm.reranker && llm.reranker.hasKey) ? 'stored — type to replace' : 'optional (Bearer token)') + '">' +
+                          '</div>' +
+                          '<div class="settings-info">Full URL of the rerank route. The model field is passed through when your server routes by model name (LiteLLM); leave it blank for single-model servers.</div>'
+                        : '') +
                     '</div>'
                   : '') +
 
@@ -4437,6 +4602,7 @@ function getViewerHTML(projectPath: string): string {
                 });
             }
             bindSelect('embModel', v => form.embeddingModel = v);
+            bindInput('embTimeout', v => form.embeddingTimeoutMinutes = Number(v));
 
             // LLM master toggle (lives in the embeddings panel) — re-render to
             // show/hide the LLM section.
@@ -4470,6 +4636,18 @@ function getViewerHTML(projectPath: string): string {
 
             // --- Send-code privacy switch ---
             bindCheckbox('llmSendCode', v => form.sendCode = v);
+
+            // --- Dedicated reranker — toggle shows/hides its fields, so re-render.
+            const rerankerEnabledEl = document.getElementById('rerankerEnabled');
+            if (rerankerEnabledEl) {
+                rerankerEnabledEl.addEventListener('change', () => {
+                    form.rerankerEnabled = rerankerEnabledEl.checked;
+                    render();
+                });
+            }
+            bindInput('rerankerEndpoint', v => form.rerankerEndpoint = v);
+            bindInput('rerankerModel', v => form.rerankerModel = v);
+            bindInput('rerankerKey', v => form.rerankerKeyInput = v);
 
             // --- Show/Hide API key ---
             const showBtn = document.getElementById('toggleKeyVisible');
@@ -4537,12 +4715,17 @@ function getViewerHTML(projectPath: string): string {
             const payload = {
                 enableEmbeddings: f.enableEmbeddings,
                 embeddingModel: f.embeddingModel,
+                embeddingTimeoutMinutes: f.embeddingTimeoutMinutes,
                 llmEnabled: f.llmEnabled,
                 llmEndpoint: f.endpoint || null,
                 llmModel: f.model || null,
                 llmSendCode: f.sendCode,
+                rerankerEnabled: f.rerankerEnabled,
+                rerankerEndpoint: f.rerankerEndpoint || null,
+                rerankerModel: f.rerankerModel || null,
             };
             if (f.apiKeyInput && f.apiKeyInput.trim()) payload.llmApiKey = f.apiKeyInput.trim();
+            if (f.rerankerKeyInput && f.rerankerKeyInput.trim()) payload.rerankerApiKey = f.rerankerKeyInput.trim();
             return payload;
         }
 

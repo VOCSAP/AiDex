@@ -110,7 +110,9 @@ Bedeutung der Werte nicht, deshalb stört sich nichts daran:
 
 Alles läuft über `http://localhost:3335`. Jeder Request ist `Content-Type:
 application/json`. Es gibt keine Authentifizierung und keinen Zustand zwischen
-Verbindungen — jeder POST steht für sich.
+Verbindungen — jeder POST steht für sich. Der Server lauscht nur auf `127.0.0.1`:
+Programme auf demselben Rechner erreichen ihn, andere Geräte im Netzwerk (z.B. ein
+ESP32) nicht direkt.
 
 ### 3a. Anzeige-Endpunkte
 

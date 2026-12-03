@@ -12,6 +12,7 @@ import { homedir } from 'os';
 import { fileURLToPath } from 'url';
 import { INDEX_DIR } from '../constants.js';
 import { escapeLikeTerm, normalizePath } from '../commands/shared.js';
+import { busyTimeoutOptions } from './busy-timeout.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -84,7 +85,7 @@ export class GlobalDatabase {
         }
 
         this.dbPath = GLOBAL_DB_PATH;
-        this.db = new Database(this.dbPath);
+        this.db = new Database(this.dbPath, busyTimeoutOptions());
 
         // Enable WAL mode
         this.db.pragma('journal_mode = WAL');

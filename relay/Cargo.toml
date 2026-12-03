@@ -1,0 +1,61 @@
+[package]
+name = "aidex-relay"
+version = "0.1.0"
+edition = "2021"
+description = "stdio relay between an MCP client session and the shared AiDex daemon"
+publish = false
+
+[lib]
+name = "aidex_relay"
+path = "src/lib.rs"
+
+[[bin]]
+name = "aidex-relay"
+path = "src/main.rs"
+
+# Test double of the daemon, launched by the integration tests. Built only
+# with `--features test-double`; `cargo build --release` produces aidex-relay alone.
+[[bin]]
+name = "fake-daemon"
+path = "src/bin/fake_daemon.rs"
+required-features = ["test-double"]
+
+[[test]]
+name = "relay"
+path = "tests/relay.rs"
+required-features = ["test-double"]
+
+[[test]]
+name = "discovery"
+path = "tests/discovery.rs"
+required-features = ["test-double"]
+
+[features]
+test-double = []
+
+[dependencies]
+base64 = "0.22"
+getrandom = "0.4"
+hmac = "0.13"
+serde_json = "1"
+sha2 = "0.11"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Console",
+  "Win32_System_Threading",
+] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

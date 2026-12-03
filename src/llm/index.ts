@@ -110,13 +110,13 @@ function createStub(): LlmModule {
 
 let _instance: LlmModule | null = null;
 
-async function loadRealModule(): Promise<LlmModule> {
+async function loadRealModule(): Promise<LlmModule | null> {
     try {
         const mod = await import('./pipeline.js');
         return await mod.createRealModule();
     } catch (err) {
         // Real module failed (missing fetch, no network, etc.) — keep stub.
-        return createStub();
+        return null;
     }
 }
 
@@ -160,7 +160,11 @@ async function ensureUpgraded(): Promise<void> {
     if (_upgradeAttempted) return;
     _upgradeAttempted = true;
     const real = await loadRealModule();
-    _instance = real;
+    if (real) {
+        _instance = real;
+    } else {
+        _upgradeAttempted = false;
+    }
 }
 
 /** Test helper. */
