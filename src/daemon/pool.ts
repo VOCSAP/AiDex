@@ -258,6 +258,8 @@ export interface PoolOptions {
     workerData?: Record<string, unknown>;
     connectModels?: () => MessagePort;
     log?: (line: string) => void;
+    /** Asked before a worker is created; none is once it answers true. */
+    buildReplaced?: () => Promise<boolean>;
 }
 
 interface Queued {
@@ -297,7 +299,7 @@ const WAIT_THRESHOLD_MS = 50;
 export class Pool implements Executor {
     private readonly members: Member[] = [];
     private readonly queue: Queued[] = [];
-    private readonly options: Required<Omit<PoolOptions, 'connectModels' | 'workerData' | 'log'>> & Pick<PoolOptions, 'connectModels' | 'workerData'>;
+    private readonly options: Required<Omit<PoolOptions, 'connectModels' | 'workerData' | 'log' | 'buildReplaced'>> & Pick<PoolOptions, 'connectModels' | 'workerData' | 'buildReplaced'>;
     private readonly log: (line: string) => void;
     private starting = 0;
     private closed = false;
@@ -409,6 +411,17 @@ export class Pool implements Executor {
     private async spawn(): Promise<Error | undefined> {
         if (this.closed) return undefined;
         this.starting += 1;
+        // Looked at once the creation counts as starting, so that no other one begins meanwhile.
+        if (this.options.buildReplaced && (await this.options.buildReplaced() || this.closed)) {
+            this.starting -= 1;
+            if (this.members.length === 0 && this.starting === 0) {
+                for (const entry of this.queue.splice(0)) {
+                    entry.detach();
+                    entry.reject(new Error('the daemon build was replaced: no new worker is created'));
+                }
+            }
+            return undefined;
+        }
         this.counters.created += 1;
         const slot = new WorkerSlot({
             workerUrl: this.options.workerUrl,
@@ -559,6 +572,8 @@ export class LaneExecutor implements Executor {
     }
 }
 
+const notStarted = (call: RoutedCall) => new Error(`the daemon build was replaced: ${call.name} was not started`);
+
 /** A call a stop of the daemon waits for. */
 export interface FinishingCall {
     tool: string;
@@ -572,7 +587,7 @@ export class EphemeralExecutor implements Executor {
     private readonly live = new Map<WorkerSlot, FinishingCall | null>();
     private closed = false;
 
-    constructor(private readonly options: Pick<PoolOptions, 'workerUrl' | 'workerData' | 'connectModels' | 'bootTimeoutMs' | 'closeWaitMs'> = {}) {}
+    constructor(private readonly options: Pick<PoolOptions, 'workerUrl' | 'workerData' | 'connectModels' | 'bootTimeoutMs' | 'closeWaitMs' | 'buildReplaced'> = {}) {}
 
     created = 0;
 
@@ -590,6 +605,7 @@ export class EphemeralExecutor implements Executor {
     }
 
     async run(call: RoutedCall): Promise<Execution> {
+        if (this.options.buildReplaced && await this.options.buildReplaced()) throw notStarted(call);
         if (this.closed) throw new Error('the daemon is shutting down');
         this.created += 1;
         const slot = new WorkerSlot({
@@ -646,7 +662,7 @@ export class SharedWorkerExecutor implements Executor {
     private closed = false;
     created = 0;
 
-    constructor(private readonly options: Pick<PoolOptions, 'workerUrl' | 'workerData' | 'connectModels' | 'bootTimeoutMs' | 'closeWaitMs'> = {}) {}
+    constructor(private readonly options: Pick<PoolOptions, 'workerUrl' | 'workerData' | 'connectModels' | 'bootTimeoutMs' | 'closeWaitMs' | 'buildReplaced'> = {}) {}
 
     get busy(): boolean {
         return this.slot !== undefined && !this.slot.idle;
@@ -657,6 +673,7 @@ export class SharedWorkerExecutor implements Executor {
      * the worker is left running: it holds the state of every session.
      */
     async run(call: RoutedCall): Promise<Execution> {
+        if (!this.slot?.alive && this.options.buildReplaced && await this.options.buildReplaced()) throw notStarted(call);
         if (this.closed) throw new Error('the daemon is shutting down');
         const slot = this.current();
         await slot.ready;

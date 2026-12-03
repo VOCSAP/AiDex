@@ -4,22 +4,12 @@
  * sees the port can talk at once and a daemon that cannot serve never publishes.
  */
 
-import { readFileSync } from 'fs';
-import { join } from 'path';
 import { loadKey } from './auth.js';
+import { buildLatch, buildWasReplaced, readStartBuildId } from './build-watch.js';
 import { canonicalCodeRoot, drainingFilePath, keyPath, ownBuildDir, stateFilePath } from './state-file.js';
 
 /** Exit status that tells a relay the native addons do not load under this node. */
 export const EXIT_ADDONS = 3;
-
-function readBuildId(buildDir: string): string {
-    try {
-        return readFileSync(join(buildDir, '.build-id'), 'utf-8').trim();
-    } catch (err) {
-        if ((err as NodeJS.ErrnoException).code === 'ENOENT') return 'unknown';
-        throw err;
-    }
-}
 
 async function loadNativeAddons(): Promise<void> {
     try {
@@ -46,6 +36,8 @@ export async function runDaemon(): Promise<void> {
         process.exit(1);
     }
 
+    // Read before the code is loaded: a build that lands during the load must not pass for this one.
+    const buildId = await readStartBuildId(buildDir);
     await loadNativeAddons();
     const { parseIdleDelay, startDaemonServer } = await import('./server.js');
     const { ModelManager } = await import('./model-manager.js');
@@ -56,18 +48,28 @@ export async function runDaemon(): Promise<void> {
     const { Router } = await import('./router.js');
     const { declaredTools } = await import('../server/tools.js');
 
-    const models = new ModelManager();
+    // Until the state file is published there is no daemon to leave, and the floor of the pool has to start.
+    let published = false;
+    const buildReplaced = buildLatch(
+        async () => published && buildWasReplaced(buildDir, buildId),
+        () => {
+            console.error('aidex daemon: the build on disk was replaced, stopping');
+            void stop();
+        },
+    );
+
+    const models = new ModelManager({ buildReplaced });
     setEmbedderFactory(remoteEmbedderFactory((model) => (texts) => models.embed(model, texts)));
 
     const ceiling = parseWorkerCeiling(process.env.AIDEX_DAEMON_WORKERS);
     if (ceiling.warning) console.error(`aidex daemon: ${ceiling.warning}`);
     const idle = parseIdleDelay(process.env.AIDEX_DAEMON_IDLE_SEC);
     if (idle.warning) console.error(`aidex daemon: ${idle.warning}`);
-    const connectModels = () => models.connect();
-    const pool = new Pool({ max: ceiling.max, connectModels });
-    const longCalls = new EphemeralExecutor({ connectModels });
-    const searchCalls = new SharedWorkerExecutor({ connectModels });
-    const hostCalls = new SharedWorkerExecutor({ connectModels });
+    const workers = { connectModels: () => models.connect(), buildReplaced };
+    const pool = new Pool({ max: ceiling.max, ...workers });
+    const longCalls = new EphemeralExecutor(workers);
+    const searchCalls = new SharedWorkerExecutor(workers);
+    const hostCalls = new SharedWorkerExecutor(workers);
     try {
         await pool.start();
     } catch (err) {
@@ -101,7 +103,8 @@ export async function runDaemon(): Promise<void> {
     const server = await startDaemonServer({
         key,
         codeRoot,
-        buildId: readBuildId(buildDir),
+        buildId,
+        buildReplaced,
         statePath: stateFilePath(codeRoot),
         startedAtMs: Math.round(Date.now() - process.uptime() * 1000),
         router,
@@ -119,6 +122,7 @@ export async function runDaemon(): Promise<void> {
         finishing: () => longCalls.finishing(),
         drainingPath: drainingFilePath(codeRoot, process.pid),
     });
+    published = true;
     // The first signal stops like `daemon stop`; a second one waits for nothing.
     let signals = 0;
     const onSignal = () => {

@@ -21,7 +21,7 @@ import {
 } from './protocol.js';
 import type { FinishingCall } from './pool.js';
 import type { Router } from './router.js';
-import { MAX_IN_FLIGHT, Session, parseHello } from './session.js';
+import { MAX_IN_FLIGHT, Session, parseHello, type Hello } from './session.js';
 import { namesAnotherDaemon, removeOwnStateFile, writeStateFile, type DaemonState } from './state-file.js';
 
 export interface DaemonLimits {
@@ -33,6 +33,8 @@ export interface DaemonLimits {
     /** Delay before the first look at who the state file names, then between looks. */
     ownerFirstCheckMs: number;
     ownerCheckMs: number;
+    /** Delay between looks at whether the build was replaced. */
+    buildCheckMs: number;
     /** The daemon leaves after this long with nothing to do; 0 for never. */
     idleMs: number;
     idlePollMs: number;
@@ -46,6 +48,7 @@ export const DEFAULT_LIMITS: DaemonLimits = {
     drainMs: 10000,
     ownerFirstCheckMs: 2000,
     ownerCheckMs: 30000,
+    buildCheckMs: 30000,
     idleMs: 600000,
     idlePollMs: 1000,
 };
@@ -80,6 +83,11 @@ export interface DaemonServerOptions {
     finishing?: () => FinishingCall[];
     /** Where a daemon that takes no new session records itself: once retired, or while a drain waits for them. */
     drainingPath?: string;
+    /**
+     * Whether the build this daemon loaded was replaced on disk, asked before a
+     * session is opened and every buildCheckMs. Leaving then is the caller's part.
+     */
+    buildReplaced?: () => Promise<boolean>;
 }
 
 export interface DaemonServer {
@@ -109,7 +117,8 @@ async function within(work: Promise<unknown>, ms: number): Promise<void> {
     }
 }
 
-type Stage = 'auth' | 'hello' | 'session' | 'control' | 'closed';
+/** `checking` is a HELLO received and not yet answered. */
+type Stage = 'auth' | 'hello' | 'checking' | 'session' | 'control' | 'closed';
 
 export async function startDaemonServer(options: DaemonServerOptions): Promise<DaemonServer> {
     const limits: DaemonLimits = { ...DEFAULT_LIMITS, ...options.limits };
@@ -123,6 +132,7 @@ export async function startDaemonServer(options: DaemonServerOptions): Promise<D
     /** Reported as retired already, while the connections in their handshake are still welcomed. */
     let leavingIdle = false;
     let ownerCheck: NodeJS.Timeout | undefined;
+    let buildCheck: NodeJS.Timeout | undefined;
     let idleCheck: NodeJS.Timeout | undefined;
     let lastActiveAt = Date.now();
     let state: DaemonState;
@@ -136,6 +146,8 @@ export async function startDaemonServer(options: DaemonServerOptions): Promise<D
         private authRaw?: Buffer;
         private proto = PROTO_MIN;
         private countedPreAuth = true;
+        /** Frames that came behind a HELLO not yet answered. */
+        private readonly held: Frame[] = [];
         private readonly timer: NodeJS.Timeout;
         private finish!: () => void;
         readonly done = new Promise<void>((resolve) => {
@@ -195,6 +207,9 @@ export async function startDaemonServer(options: DaemonServerOptions): Promise<D
                     return;
                 case 'hello':
                     this.onFirstFrame(frame);
+                    return;
+                case 'checking':
+                    this.held.push(frame);
                     return;
                 case 'session':
                     if (frame.type === FrameType.BYE) {
@@ -280,12 +295,29 @@ export async function startDaemonServer(options: DaemonServerOptions): Promise<D
                 this.refuse(result.code, result.message);
                 return;
             }
+            if (!options.buildReplaced) {
+                this.admit(result.hello);
+                return;
+            }
+            this.stage = 'checking';
+            void options.buildReplaced().then((replaced) => {
+                if (this.stage !== 'checking') return;
+                if (replaced || shuttingDown || retired) {
+                    this.refuse('shutting_down', 'daemon is shutting down');
+                    return;
+                }
+                this.admit(result.hello);
+                for (const held of this.held) this.onFrame(held);
+            });
+        }
+
+        private admit(hello: Hello): void {
             if (sessions.size >= limits.sessions) {
                 this.refuse('session_limit', `${limits.sessions} sessions are open`);
                 return;
             }
             const id = randomBytes(8).toString('hex');
-            const session = new Session(id, result.hello, (type, payload) => this.sendFrame(type, payload), options.router, limits.inFlight);
+            const session = new Session(id, hello, (type, payload) => this.sendFrame(type, payload), options.router, limits.inFlight);
             sessions.set(id, session);
             this.session = session;
             this.stage = 'session';
@@ -342,7 +374,7 @@ export async function startDaemonServer(options: DaemonServerOptions): Promise<D
 
         /** Accepted, and not yet either a session or a control request. */
         get greeting(): boolean {
-            return this.stage === 'auth' || this.stage === 'hello';
+            return this.stage === 'auth' || this.stage === 'hello' || this.stage === 'checking';
         }
 
         end(): void {
@@ -432,6 +464,7 @@ export async function startDaemonServer(options: DaemonServerOptions): Promise<D
     function drain(): Promise<void> {
         draining ??= (async () => {
             clearTimeout(ownerCheck);
+            clearTimeout(buildCheck);
             clearTimeout(idleCheck);
             const reachable = (options.finishing?.().length ?? 0) > 0;
             // Recorded before the state file goes, so that `daemon status` never finds neither.
@@ -489,6 +522,13 @@ export async function startDaemonServer(options: DaemonServerOptions): Promise<D
         }, delayMs);
     }
     checkOwnerAfter(limits.ownerFirstCheckMs);
+
+    function checkBuildLater(buildReplaced: () => Promise<boolean>): void {
+        buildCheck = setTimeout(async () => {
+            if (!await buildReplaced() && !shuttingDown) checkBuildLater(buildReplaced);
+        }, limits.buildCheckMs);
+    }
+    if (options.buildReplaced) checkBuildLater(options.buildReplaced);
 
     /**
      * Gives up the state file, so that no relay finds the daemon any more, but

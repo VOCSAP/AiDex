@@ -494,13 +494,13 @@ Après `npm run build`, un daemon vivant garde l'ancien code, mais tout import p
 
 **DÉCISION : un identifiant de build lu sur disque, et un retrait ordonné.**
 
-- `npm run build` écrit `build/.build-id` en dernière étape. Le daemon le garde en mémoire à son démarrage.
-- **Le daemon se compare au fichier sur disque, jamais à un relais** : à chaque nouvelle connexion, avant de créer un worker, et toutes les 30 s. Un relais ancien ne peut donc pas faire sortir un daemon neuf.
-- Dès qu'il se sait périmé : il retire son fichier d'état, n'accepte plus de session, garde l'écoute `CONTROL` tant qu'un `init` tourne (sinon la ferme), et ne crée plus aucun worker.
+- `npm run build` écrit `build/.build-id` en dernière étape. Le daemon le garde en mémoire à son démarrage, lu avant de charger son code : un build arrivé pendant le chargement est vu comme un remplacement.
+- **Le daemon se compare au fichier sur disque, jamais à un relais** : à chaque `HELLO` avant d'ouvrir la session (refus `shutting_down` ; `CONTROL` reste servi sans contrôle), avant de créer un worker, et toutes les 30 s. Un relais ancien ne peut donc pas faire sortir un daemon neuf. La comparaison est une lecture asynchrone unique : un fichier absent, tenu, illisible ou vide ne dit rien. Tant que le fichier d'état n'est pas publié, rien n'est tenu pour périmé. Au démarrage seulement, un fichier tenu par un autre processus est relu pendant environ 0,9 s.
+- Dès qu'il se sait périmé, il suit la séquence d'arrêt du §6.3, comme sur `daemon stop`, y compris s'il s'était déjà retiré (§6.1) : il retire son fichier d'état, n'accepte plus de session, garde l'écoute `CONTROL` tant qu'un `init` tourne (sinon la ferme), et ne crée plus aucun worker, y compris de modèle pour un rafraîchissement d'embeddings en tâche de fond, dont l'échec est journalisé. Un appel qui demandait ce worker reçoit une erreur.
 - Une session sans appel en vol est fermée tout de suite ; son relais se reconnecte, lance ou rejoint le daemon neuf, rejoue `initialize`. Rien n'est perdu.
 - Une session avec un appel court en vol est fermée quand il se termine (10 s au plus).
 - `init` et `global_init` ne sont pas attendus : leur session est fermée, leur worker éphémère finit son travail avec le code qu'il a chargé, puis le daemon sort.
-- `aidex daemon restart` déclenche la même séquence.
+- `aidex daemon restart [--force]` est un alias de `stop [--force]` : le relais d'une session ouverte lance le daemon suivant.
 
 Résidu accepté : pendant l'écriture des fichiers par `tsc`, avant le nouvel identifiant, un import tardif peut charger un fichier neuf. Les serveurs directs ont ce défaut aujourd'hui.
 

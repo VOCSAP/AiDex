@@ -509,12 +509,13 @@ async function main() {
             await runDaemon();
             return;
         }
-        if (args[1] === 'status' || args[1] === 'stop') {
+        // A relay launches the next daemon, so a restart is a stop.
+        if (args[1] === 'status' || args[1] === 'stop' || args[1] === 'restart') {
             const { runControlCommand } = await import('./daemon/control.js');
-            process.exitCode = await runControlCommand(args[1], args[2] === '--force');
+            process.exitCode = await runControlCommand(args[1] === 'status' ? 'status' : 'stop', args[2] === '--force');
             return;
         }
-        console.error(`Usage: ${PRODUCT_NAME_LOWER} daemon run|status|stop [--force]`);
+        console.error(`Usage: ${PRODUCT_NAME_LOWER} daemon run|status|stop|restart [--force]`);
         process.exit(2);
     }
 

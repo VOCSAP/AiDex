@@ -258,9 +258,9 @@ describe('daemon status', () => {
     test('an unknown daemon subcommand prints the usage and exits 2', () => {
         const home = makeHome();
         try {
-            const r = cli(home, ['daemon', 'restart']);
+            const r = cli(home, ['daemon', 'reload']);
             expect(r.status).toBe(2);
-            expect(r.stderr).toContain('daemon run|status|stop');
+            expect(r.stderr).toContain('daemon run|status|stop|restart [--force]');
         } finally {
             removeHome(home);
         }

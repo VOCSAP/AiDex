@@ -24,6 +24,8 @@ export interface ModelManagerOptions {
     /** A request whose model has not loaded after this long fails and its worker is terminated. */
     loadTimeoutMs?: number;
     workerUrl?: URL;
+    /** Asked before a worker is created; none is once it answers true. */
+    buildReplaced?: () => Promise<boolean>;
 }
 
 export const MODEL_WORKER_DEFAULTS = {
@@ -86,7 +88,7 @@ export class ModelManager {
     private readonly starting = new Map<string, Promise<Entry>>();
     private readonly ending = new Map<string, Promise<void>>();
     private readonly ports = new Set<MessagePort>();
-    private readonly options: Required<ModelManagerOptions>;
+    private readonly options: Required<Omit<ModelManagerOptions, 'buildReplaced'>> & Pick<ModelManagerOptions, 'buildReplaced'>;
     private closed = false;
     private created = 0;
     private evicted = 0;
@@ -165,7 +167,13 @@ export class ModelManager {
         if (existing) return Promise.resolve(existing);
         const pending = this.starting.get(model.id);
         if (pending) return pending;
-        const made = this.makeRoom().then(() => this.patiently(this.ending.get(model.id))).then(() => {
+        const made = this.makeRoom().then(() => this.patiently(this.ending.get(model.id))).then(async () => {
+            if (await this.options.buildReplaced?.()) {
+                const refusal = `the daemon build was replaced: no ${model.id} model worker is created`;
+                // The caller may be a background refresh, whose failure nobody reads.
+                console.error(`aidex daemon: ${refusal}`);
+                throw new Error(refusal);
+            }
             if (this.closed) throw new Error(SHUT_DOWN);
             return this.start(model);
         });
