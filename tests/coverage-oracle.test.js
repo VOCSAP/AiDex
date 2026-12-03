@@ -522,17 +522,16 @@ describe('coverage oracle differential', () => {
      * a phantom duplicate of the real one in the global registry, and the same
      * meaningless string landed in `metadata.project_root`.
      */
-    test('a relative project path is resolved before anything records it', async () => {
+    test('a relative project path is resolved before anything records it', () => {
         const rel = createFixture();
-        const cwd = process.cwd();
-        try {
-            process.chdir(rel);
-            const result = await init({ path: '.' });
-            expect(result.success).toBe(true);
-            expect(result.indexPath).not.toMatch(/^\.[\\/]/);
-        } finally {
-            process.chdir(cwd);
-        }
+        const initUrl = new URL('../build/commands/init.js', import.meta.url).href;
+        const script = `const { init } = await import(${JSON.stringify(initUrl)});
+            console.log(JSON.stringify(await init({ path: '.' })));`;
+        const child = spawnSync(process.execPath, ['--input-type=module', '-e', script], { cwd: rel, encoding: 'utf-8', timeout: 30000 });
+        expect({ status: child.status, stderr: child.stderr }).toEqual({ status: 0, stderr: expect.any(String) });
+        const result = JSON.parse(child.stdout.trim().split('\n').pop());
+        expect(result.success).toBe(true);
+        expect(result.indexPath).not.toMatch(/^\.[\\/]/);
 
         const db = new Database(join(rel, '.aidex', 'index.db'), { readonly: true });
         const root = db.prepare("SELECT value v FROM metadata WHERE key='project_root'").get().v;
