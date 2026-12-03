@@ -134,6 +134,11 @@ export class Router {
         };
     }
 
+    /** A call is running or waiting in some lane. */
+    get busy(): boolean {
+        return Object.values(this.counts).some((lane) => lane.running + lane.queued > 0);
+    }
+
     /** A call a stop would have to wait for is refused instead of started, queued ones included. */
     beginStop(): void {
         this.stopping = true;

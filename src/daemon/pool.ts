@@ -365,6 +365,11 @@ export class Pool implements Executor {
         };
     }
 
+    /** A call is queued or running, or has left background work behind. */
+    get busy(): boolean {
+        return this.queue.length > 0 || this.members.some((m) => m.backgrounds > 0);
+    }
+
     /** Thread ids of the live workers, each proved by a round trip. */
     pingAll(timeoutMs = 2000): Promise<number[]> {
         return Promise.all(this.members.map((m) => m.slot.ping(timeoutMs)));
@@ -539,7 +544,11 @@ export class Pool implements Executor {
 
 /** Sends each call to the executor of its lane. */
 export class LaneExecutor implements Executor {
-    constructor(private readonly lanes: Record<Lane, Executor>) {}
+    constructor(private readonly lanes: Record<Lane, Executor & { readonly busy: boolean }>) {}
+
+    get busy(): boolean {
+        return Object.values(this.lanes).some((executor) => executor.busy);
+    }
 
     run(call: RoutedCall): Promise<Execution> {
         return this.lanes[call.lane].run(call);
@@ -569,6 +578,11 @@ export class EphemeralExecutor implements Executor {
 
     get liveCount(): number {
         return this.live.size;
+    }
+
+    /** A worker lives as long as its call and the background work of that call. */
+    get busy(): boolean {
+        return this.live.size > 0;
     }
 
     finishing(): FinishingCall[] {
@@ -633,6 +647,10 @@ export class SharedWorkerExecutor implements Executor {
     created = 0;
 
     constructor(private readonly options: Pick<PoolOptions, 'workerUrl' | 'workerData' | 'connectModels' | 'bootTimeoutMs' | 'closeWaitMs'> = {}) {}
+
+    get busy(): boolean {
+        return this.slot !== undefined && !this.slot.idle;
+    }
 
     /**
      * A call past its timeoutMs gets an error result and frees its lane, but

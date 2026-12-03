@@ -33,6 +33,9 @@ export interface DaemonLimits {
     /** Delay before the first look at who the state file names, then between looks. */
     ownerFirstCheckMs: number;
     ownerCheckMs: number;
+    /** The daemon leaves after this long with nothing to do; 0 for never. */
+    idleMs: number;
+    idlePollMs: number;
 }
 
 export const DEFAULT_LIMITS: DaemonLimits = {
@@ -43,7 +46,19 @@ export const DEFAULT_LIMITS: DaemonLimits = {
     drainMs: 10000,
     ownerFirstCheckMs: 2000,
     ownerCheckMs: 30000,
+    idleMs: 600000,
+    idlePollMs: 1000,
 };
+
+/** Longest idle delay accepted, about 24.8 days. */
+const MAX_TIMER_MS = 2 ** 31 - 1;
+
+export function parseIdleDelay(raw: string | undefined): { idleMs: number; warning?: string } {
+    const fallback = DEFAULT_LIMITS.idleMs;
+    if (raw === undefined || raw.trim() === '') return { idleMs: fallback };
+    if (/^\s*\d+\s*$/.test(raw)) return { idleMs: Math.min(Number(raw) * 1000, MAX_TIMER_MS) };
+    return { idleMs: fallback, warning: `AIDEX_DAEMON_IDLE_SEC=${raw} is not a whole number of seconds; using ${fallback / 1000}` };
+}
 
 export interface DaemonServerOptions {
     key: Buffer;
@@ -57,7 +72,9 @@ export interface DaemonServerOptions {
     limits?: Partial<DaemonLimits>;
     /** Called after a CONTROL stop request has been answered. */
     onStopRequested?: () => void;
-    /** Called once the state file named another daemon and the last session has closed since. */
+    /** Work that may outlive its session, which keeps the daemon from being idle. */
+    busy?: () => boolean;
+    /** Called once the daemon gave up its place, surplus or idle, and has no session left. */
     onRetired?: () => void;
     /** The calls a stop waits for. While there are any, a draining daemon keeps answering CONTROL. */
     finishing?: () => FinishingCall[];
@@ -82,6 +99,16 @@ function globalEnv(): Record<string, string | null> {
     return Object.fromEntries(GLOBAL_ENV_NAMES.map((name) => [name, process.env[name] ?? null]));
 }
 
+/** Resolves with `work`, or after `ms` without it; no timer is left to hold the process. */
+async function within(work: Promise<unknown>, ms: number): Promise<void> {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+        await Promise.race([work, new Promise<void>((resolve) => { timer = setTimeout(resolve, ms); })]);
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
 type Stage = 'auth' | 'hello' | 'session' | 'control' | 'closed';
 
 export async function startDaemonServer(options: DaemonServerOptions): Promise<DaemonServer> {
@@ -93,8 +120,11 @@ export async function startDaemonServer(options: DaemonServerOptions): Promise<D
     let shuttingDown = false;
     let stoppingSince = 0;
     let retired = false;
-    let noSessionLeft: (() => void) | undefined;
+    /** Reported as retired already, while the connections in their handshake are still welcomed. */
+    let leavingIdle = false;
     let ownerCheck: NodeJS.Timeout | undefined;
+    let idleCheck: NodeJS.Timeout | undefined;
+    let lastActiveAt = Date.now();
     let state: DaemonState;
 
     class Conn {
@@ -310,6 +340,11 @@ export async function startDaemonServer(options: DaemonServerOptions): Promise<D
             return this.stage !== 'session' || (this.session?.inFlight ?? 0) === 0;
         }
 
+        /** Accepted, and not yet either a session or a control request. */
+        get greeting(): boolean {
+            return this.stage === 'auth' || this.stage === 'hello';
+        }
+
         end(): void {
             this.socket.end();
         }
@@ -327,7 +362,8 @@ export async function startDaemonServer(options: DaemonServerOptions): Promise<D
             if (this.session) {
                 sessions.delete(this.session.id);
                 void this.session.close();
-                if (sessions.size === 0) noSessionLeft?.();
+                lastActiveAt = Date.now();
+                if (retired && sessions.size === 0) options.onRetired?.();
             }
         }
     }
@@ -344,7 +380,7 @@ export async function startDaemonServer(options: DaemonServerOptions): Promise<D
             sessions: sessions.size,
             in_flight: [...sessions.values()].reduce((n, s) => n + s.inFlight, 0),
             lanes: options.router.stats(),
-            ...(retired && { retired: true }),
+            ...((retired || leavingIdle) && { retired: true }),
             ...(shuttingDown && {
                 stopping: {
                     since_ms: stoppingSince,
@@ -396,6 +432,7 @@ export async function startDaemonServer(options: DaemonServerOptions): Promise<D
     function drain(): Promise<void> {
         draining ??= (async () => {
             clearTimeout(ownerCheck);
+            clearTimeout(idleCheck);
             const reachable = (options.finishing?.().length ?? 0) > 0;
             // Recorded before the state file goes, so that `daemon status` never finds neither.
             if (reachable && options.drainingPath) record(options.drainingPath);
@@ -420,28 +457,23 @@ export async function startDaemonServer(options: DaemonServerOptions): Promise<D
                 await new Promise((resolve) => setTimeout(resolve, 25));
                 endIdle();
             }
-            await Promise.race([
-                pendingBackground(),
-                new Promise((resolve) => setTimeout(resolve, Math.max(0, deadline - Date.now()))),
-            ]);
+            await within(pendingBackground(), Math.max(0, deadline - Date.now()));
             for (const conn of connections) if (conn.stage === 'session') conn.destroy();
         })();
         return draining;
     }
 
     /**
-     * Takes no new session and resolves once the open ones have closed by
-     * themselves. The listener stays, and a record lets `daemon status` and
-     * `daemon stop` reach it although the state file names another; the drain
-     * that follows closes the listener, or keeps it while a call has to finish.
+     * Takes no new session and leaves the open ones to close by themselves. The
+     * listener stays, and a record lets `daemon status` and `daemon stop` reach
+     * it although the state file does not name it; the drain that follows closes
+     * the listener, or keeps it while a call has to finish.
      */
-    function retire(): Promise<void> {
+    function retire(): void {
+        if (retired) return;
         retired = true;
         if (options.drainingPath) record(options.drainingPath);
-        return new Promise((resolve) => {
-            noSessionLeft = resolve;
-            if (sessions.size === 0) resolve();
-        });
+        if (sessions.size === 0) options.onRetired?.();
     }
 
     function checkOwnerAfter(delayMs: number): void {
@@ -453,11 +485,38 @@ export async function startDaemonServer(options: DaemonServerOptions): Promise<D
                 return;
             }
             console.error('aidex daemon: the state file names another daemon, taking no new session');
-            await retire();
-            options.onRetired?.();
+            retire();
         }, delayMs);
     }
     checkOwnerAfter(limits.ownerFirstCheckMs);
+
+    /**
+     * Gives up the state file, so that no relay finds the daemon any more, but
+     * lets the connections already in their handshake become sessions before it
+     * retires.
+     */
+    async function leaveIdle(): Promise<void> {
+        leavingIdle = true;
+        if (options.drainingPath) record(options.drainingPath);
+        removeOwnStateFile(options.statePath, own);
+        const arriving = [...connections];
+        while (!shuttingDown && arriving.some((conn) => conn.greeting)) {
+            await new Promise((resolve) => setTimeout(resolve, 25));
+        }
+        if (!shuttingDown) retire();
+    }
+
+    // Looked at by polling: background work ends without any session to report it.
+    function checkIdle(): void {
+        if (sessions.size > 0 || options.router.busy || options.busy?.()) lastActiveAt = Date.now();
+        if (Date.now() - lastActiveAt < limits.idleMs) {
+            idleCheck = setTimeout(checkIdle, limits.idlePollMs);
+            return;
+        }
+        console.error(`aidex daemon: idle for ${limits.idleMs} ms, leaving`);
+        void leaveIdle();
+    }
+    if (limits.idleMs > 0) idleCheck = setTimeout(checkIdle, limits.idlePollMs);
 
     let closing: Promise<void> | undefined;
     function close(): Promise<void> {
@@ -465,10 +524,7 @@ export async function startDaemonServer(options: DaemonServerOptions): Promise<D
             await drain();
             net.close();
             const control = [...connections].filter((c) => c.stage === 'control');
-            await Promise.race([
-                Promise.all(control.map((c) => c.done)),
-                new Promise((resolve) => setTimeout(resolve, 1000)),
-            ]);
+            await within(Promise.all(control.map((c) => c.done)), 1000);
             for (const conn of connections) conn.destroy();
             if (options.drainingPath) removeOwnStateFile(options.drainingPath, own);
         })();

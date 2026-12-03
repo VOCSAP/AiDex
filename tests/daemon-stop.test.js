@@ -23,6 +23,7 @@ import {
     readState,
     removeHome,
     root8,
+    rpc,
     startDaemon,
 } from './helpers/daemon-harness.js';
 
@@ -836,6 +837,78 @@ describe('a surplus daemon whose last session closes during an init', () => {
 
     test('leaves the state file to the daemon it names', () => {
         expect(seen.named).toBe('successor');
+    });
+});
+
+describe('a daemon whose idle delay passes during an init, its session closed', () => {
+    let setup;
+    let daemon;
+    const seen = {};
+
+    beforeAll(async () => {
+        setup = stopHome();
+        const { home, project, env } = setup;
+        const started = await startInit(home, { ...env, AIDEX_DAEMON_IDLE_SEC: '2' }, project);
+        daemon = started.daemon;
+        started.client.send(TYPE.BYE);
+        await sleep(5000);
+        seen.alive = daemon.child.exitCode === null;
+        seen.published = readState(daemon.statePath)?.pid;
+        writeFileSync(join(home, 'release'), '');
+        seen.exit = await exitWithin(daemon, 20000);
+        seen.done = stubLog(home).includes('done');
+    }, 150000);
+
+    afterAll(async () => {
+        if (setup) writeFileSync(join(setup.home, 'release'), '');
+        await daemon?.stop();
+        if (setup) removeHome(setup.home);
+    });
+
+    test('is not idle: it keeps its place until the init is over, then leaves', () => {
+        expect(seen.alive).toBe(true);
+        expect(seen.published).toBe(daemon.child.pid);
+        expect(seen.done).toBe(true);
+        expect(seen.exit).toBe(0);
+    });
+});
+
+describe('a daemon whose idle delay passes during background work, its session closed', () => {
+    let setup;
+    let daemon;
+    const seen = {};
+
+    beforeAll(async () => {
+        setup = stopHome();
+        const { home, project, env } = setup;
+        writeFileSync(join(home, 'release'), '');
+        daemon = await startDaemon(home, { env: { ...env, AIDEX_DAEMON_IDLE_SEC: '2' } });
+        const { client } = await openSession(daemon, { hello: { cwd: project } });
+        const tool = (id, name, args) => rpc(client, { id, method: 'tools/call', params: { name, arguments: args } }, 60000);
+        await tool(1, 'aidex_init', { path: project, embeddings: true });
+        unlinkSync(join(home, 'release'));
+        const before = stubLog(home).filter((event) => event === 'embed').length;
+        writeFileSync(join(project, 'src', 'a.ts'), 'export function renamedFn(): number { return 2; }\n');
+        await tool(2, 'aidex_update', { path: project, file: 'src/a.ts' });
+        await until(() => stubLog(home).filter((event) => event === 'embed').length > before, 30000, 'the background embedding');
+        client.send(TYPE.BYE);
+        await sleep(5000);
+        seen.alive = daemon.child.exitCode === null;
+        seen.published = readState(daemon.statePath)?.pid;
+        writeFileSync(join(home, 'release'), '');
+        seen.exit = await exitWithin(daemon, 20000);
+    }, 150000);
+
+    afterAll(async () => {
+        if (setup) writeFileSync(join(setup.home, 'release'), '');
+        await daemon?.stop();
+        if (setup) removeHome(setup.home);
+    });
+
+    test('is not idle: it keeps its place until that work is over, then leaves', () => {
+        expect(seen.alive).toBe(true);
+        expect(seen.published).toBe(daemon.child.pid);
+        expect(seen.exit).toBe(0);
     });
 });
 

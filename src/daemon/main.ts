@@ -47,7 +47,7 @@ export async function runDaemon(): Promise<void> {
     }
 
     await loadNativeAddons();
-    const { startDaemonServer } = await import('./server.js');
+    const { parseIdleDelay, startDaemonServer } = await import('./server.js');
     const { ModelManager } = await import('./model-manager.js');
     const { remoteEmbedderFactory } = await import('./remote-embedder.js');
     const { setEmbedderFactory } = await import('../embeddings/embedder.js');
@@ -61,6 +61,8 @@ export async function runDaemon(): Promise<void> {
 
     const ceiling = parseWorkerCeiling(process.env.AIDEX_DAEMON_WORKERS);
     if (ceiling.warning) console.error(`aidex daemon: ${ceiling.warning}`);
+    const idle = parseIdleDelay(process.env.AIDEX_DAEMON_IDLE_SEC);
+    if (idle.warning) console.error(`aidex daemon: ${idle.warning}`);
     const connectModels = () => models.connect();
     const pool = new Pool({ max: ceiling.max, connectModels });
     const longCalls = new EphemeralExecutor({ connectModels });
@@ -112,6 +114,8 @@ export async function runDaemon(): Promise<void> {
         }),
         onStopRequested: () => void stop(),
         onRetired: () => void stop(),
+        busy: () => executor.busy,
+        limits: { idleMs: idle.idleMs },
         finishing: () => longCalls.finishing(),
         drainingPath: drainingFilePath(codeRoot, process.pid),
     });
