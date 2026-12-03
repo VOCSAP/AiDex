@@ -103,6 +103,7 @@ export class Router {
     private readonly longGate: Gate;
     private readonly searchGate: Gate;
     private readonly hostGate = new Gate(1);
+    private stopping = false;
     private readonly backgroundWaitMs: number;
     private readonly log: (line: string) => void;
     private readonly counts: Record<Lane, LaneStats> = {
@@ -131,6 +132,11 @@ export class Router {
             host: copy('host'),
             projectsHeld: this.projects.size,
         };
+    }
+
+    /** A call a stop would have to wait for is refused instead of started, queued ones included. */
+    beginStop(): void {
+        this.stopping = true;
     }
 
     async call(name: string, rawArgs: Record<string, unknown>, context: CallContext): Promise<ToolResult> {
@@ -163,6 +169,10 @@ export class Router {
                 releaseProject?.();
                 throw new CallCancelled();
             }
+            if (this.stopping && route.finishOnStop) {
+                releaseProject?.();
+                throw new Error(`the daemon is stopping: ${name} was not started`);
+            }
 
             this.counts[lane].queued -= 1;
             this.counts[lane].running += 1;
@@ -179,6 +189,7 @@ export class Router {
                     busyMs: route.busyMs ?? null,
                     signal: context.signal,
                     timeoutMs: callTimeoutOf(route, args),
+                    finishOnStop: route.finishOnStop,
                 });
             } catch (err) {
                 releaseProject?.();

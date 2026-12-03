@@ -511,10 +511,10 @@ async function main() {
         }
         if (args[1] === 'status' || args[1] === 'stop') {
             const { runControlCommand } = await import('./daemon/control.js');
-            process.exitCode = await runControlCommand(args[1]);
+            process.exitCode = await runControlCommand(args[1], args[2] === '--force');
             return;
         }
-        console.error(`Usage: ${PRODUCT_NAME_LOWER} daemon run|status|stop`);
+        console.error(`Usage: ${PRODUCT_NAME_LOWER} daemon run|status|stop [--force]`);
         process.exit(2);
     }
 

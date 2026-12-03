@@ -19,6 +19,7 @@ import {
     type ErrorCode,
     type Frame,
 } from './protocol.js';
+import type { FinishingCall } from './pool.js';
 import type { Router } from './router.js';
 import { MAX_IN_FLIGHT, Session, parseHello } from './session.js';
 import { removeOwnStateFile, writeStateFile, type DaemonState } from './state-file.js';
@@ -51,6 +52,10 @@ export interface DaemonServerOptions {
     limits?: Partial<DaemonLimits>;
     /** Called after a CONTROL stop request has been answered. */
     onStopRequested?: () => void;
+    /** The calls a stop waits for. While there are any, a draining daemon keeps answering CONTROL. */
+    finishing?: () => FinishingCall[];
+    /** Where a draining daemon records itself while it waits for them. */
+    drainingPath?: string;
 }
 
 export interface DaemonServer {
@@ -58,7 +63,9 @@ export interface DaemonServer {
     readonly instance: string;
     sessionCount(): number;
     preAuthCount(): number;
-    /** Removes the state file, stops listening, lets calls in flight finish, then closes every connection. */
+    /** Removes the state file, takes no new session, lets calls in flight finish, then closes every session. */
+    drain(): Promise<void>;
+    /** Drains, stops listening and closes every connection. */
     close(): Promise<void>;
 }
 
@@ -77,6 +84,7 @@ export async function startDaemonServer(options: DaemonServerOptions): Promise<D
     const connections = new Set<Conn>();
     let preAuth = 0;
     let shuttingDown = false;
+    let stoppingSince = 0;
     let state: DaemonState;
 
     class Conn {
@@ -213,7 +221,7 @@ export async function startDaemonServer(options: DaemonServerOptions): Promise<D
         }
 
         private onFirstFrame(frame: Frame): void {
-            if (shuttingDown) {
+            if (shuttingDown && frame.type !== FrameType.CONTROL) {
                 this.refuse('shutting_down', 'daemon is shutting down');
                 return;
             }
@@ -325,12 +333,18 @@ export async function startDaemonServer(options: DaemonServerOptions): Promise<D
             sessions: sessions.size,
             in_flight: [...sessions.values()].reduce((n, s) => n + s.inFlight, 0),
             lanes: options.router.stats(),
+            ...(shuttingDown && {
+                stopping: {
+                    since_ms: stoppingSince,
+                    finishing: (options.finishing?.() ?? []).map((c) => ({ ...c, elapsed_ms: Date.now() - c.started_at_ms })),
+                },
+            }),
             ...(await options.extraStatus?.()),
         };
     }
 
     const net: NetServer = createServer((socket) => {
-        if (shuttingDown || preAuth >= limits.preAuthConnections) {
+        if (preAuth >= limits.preAuthConnections) {
             socket.destroy();
             return;
         }
@@ -356,30 +370,60 @@ export async function startDaemonServer(options: DaemonServerOptions): Promise<D
     };
     writeStateFile(options.statePath, state);
 
-    let closing: Promise<void> | undefined;
-    async function close(): Promise<void> {
-        if (closing) return closing;
-        closing = (async () => {
-            removeOwnStateFile(options.statePath, { pid: process.pid, instance });
+    const own = { pid: process.pid, instance };
+
+    function record(path: string): void {
+        try {
+            writeStateFile(path, state);
+        } catch (err) {
+            console.error(`aidex daemon: cannot record the stopping daemon, daemon status will not see it: ${(err as Error).message}`);
+        }
+    }
+
+    let draining: Promise<void> | undefined;
+    function drain(): Promise<void> {
+        draining ??= (async () => {
+            const reachable = (options.finishing?.().length ?? 0) > 0;
+            // Recorded before the state file goes, so that `daemon status` never finds neither.
+            if (reachable && options.drainingPath) record(options.drainingPath);
+            removeOwnStateFile(options.statePath, own);
             shuttingDown = true;
-            net.close();
-            for (const conn of connections) if (conn.idle && conn.stage !== 'control') conn.end();
+            stoppingSince = Date.now();
+            // No relay reads the record, so staying reachable does not keep a successor from starting.
+            if (!reachable) net.close();
+            const endIdle = () => {
+                for (const conn of connections) {
+                    if (conn.idle && (reachable ? conn.stage === 'session' : conn.stage !== 'control')) conn.end();
+                }
+            };
+            endIdle();
             const deadline = Date.now() + limits.drainMs;
             const busy = () => [...connections].some((c) => !c.idle);
             while (busy() && Date.now() < deadline) {
                 await new Promise((resolve) => setTimeout(resolve, 25));
-                for (const conn of connections) if (conn.idle && conn.stage !== 'control') conn.end();
+                endIdle();
             }
             await Promise.race([
                 pendingBackground(),
                 new Promise((resolve) => setTimeout(resolve, Math.max(0, deadline - Date.now()))),
             ]);
+            for (const conn of connections) if (conn.stage === 'session') conn.destroy();
+        })();
+        return draining;
+    }
+
+    let closing: Promise<void> | undefined;
+    function close(): Promise<void> {
+        closing ??= (async () => {
+            await drain();
+            net.close();
             const control = [...connections].filter((c) => c.stage === 'control');
             await Promise.race([
                 Promise.all(control.map((c) => c.done)),
                 new Promise((resolve) => setTimeout(resolve, 1000)),
             ]);
             for (const conn of connections) conn.destroy();
+            if (options.drainingPath) removeOwnStateFile(options.drainingPath, own);
         })();
         return closing;
     }
@@ -389,6 +433,7 @@ export async function startDaemonServer(options: DaemonServerOptions): Promise<D
         instance,
         sessionCount: () => sessions.size,
         preAuthCount: () => preAuth,
+        drain,
         close,
     };
 }

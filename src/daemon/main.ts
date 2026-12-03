@@ -7,7 +7,7 @@
 import { readFileSync } from 'fs';
 import { join } from 'path';
 import { loadKey } from './auth.js';
-import { canonicalCodeRoot, keyPath, ownBuildDir, stateFilePath } from './state-file.js';
+import { canonicalCodeRoot, drainingFilePath, keyPath, ownBuildDir, stateFilePath } from './state-file.js';
 
 /** Exit status that tells a relay the native addons do not load under this node. */
 export const EXIT_ADDONS = 3;
@@ -89,9 +89,11 @@ export async function runDaemon(): Promise<void> {
     const stop = async () => {
         if (stopping) return;
         stopping = true;
-        await server.close();
+        router.beginStop();
+        await server.drain();
         await executor.close();
         await models.close();
+        await server.close();
         process.exit(0);
     };
     const server = await startDaemonServer({
@@ -109,8 +111,17 @@ export async function runDaemon(): Promise<void> {
             models: models.stats(),
         }),
         onStopRequested: () => void stop(),
+        finishing: () => longCalls.finishing(),
+        drainingPath: drainingFilePath(codeRoot, process.pid),
     });
-    process.on('SIGTERM', () => void stop());
-    process.on('SIGINT', () => void stop());
+    // The first signal stops like `daemon stop`; a second one waits for nothing.
+    let signals = 0;
+    const onSignal = () => {
+        signals += 1;
+        if (signals > 1) process.exit(1);
+        void stop();
+    };
+    process.on('SIGTERM', onSignal);
+    process.on('SIGINT', onSignal);
     console.error(`aidex daemon listening on 127.0.0.1:${server.port}, instance ${server.instance}`);
 }

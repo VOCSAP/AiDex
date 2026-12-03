@@ -19,6 +19,8 @@ export interface Route {
     exclusive?: boolean;
     /** A read that lists stale files instead of reindexing them while its project's write lane is busy. */
     skipStaleReindexWhenBusy?: boolean;
+    /** A stop waits for this call to end instead of bounding it, and refuses it once begun. */
+    finishOnStop?: boolean;
     /** Longest the call may run before its worker is stopped; absent leaves it unbounded. */
     timeoutMs?: number;
     /** A numeric argument, in seconds, the call waits on purpose: it is added to timeoutMs, up to `max`. */
@@ -68,8 +70,8 @@ export const ROUTES: Readonly<Record<string, Route>> = {
     global_refresh: write,
     global_guideline: write,
 
-    init: { lane: 'long' },
-    global_init: { lane: 'long', exclusive: true, noProjectLane: true },
+    init: { lane: 'long', finishOnStop: true },
+    global_init: { lane: 'long', exclusive: true, noProjectLane: true, finishOnStop: true },
     screenshot: {
         lane: 'long',
         noProjectLane: true,

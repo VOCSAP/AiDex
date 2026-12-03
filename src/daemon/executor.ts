@@ -21,6 +21,8 @@ export interface RoutedCall {
     signal?: AbortSignal;
     /** The tool's own bound, for executors without a bound of their own. */
     timeoutMs?: number;
+    /** A stop of the daemon waits for this call instead of ending its worker. */
+    finishOnStop?: boolean;
 }
 
 export interface Execution {

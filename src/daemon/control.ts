@@ -18,11 +18,13 @@ import {
 } from './protocol.js';
 import {
     canonicalCodeRoot,
+    drainingFilePaths,
     keyPath,
     ownBuildDir,
     readStateFile,
     removeOwnStateFile,
     stateFilePath,
+    type DaemonState,
 } from './state-file.js';
 
 export type ControlOp = 'status' | 'stop';
@@ -103,12 +105,17 @@ function processStartMs(pid: number): number | null {
             '-Command',
             `[DateTimeOffset]::new((Get-Process -Id ${pid} -ErrorAction Stop).StartTime).ToUnixTimeMilliseconds()`,
         ], { encoding: 'utf-8', timeout: 15000, windowsHide: true });
-        const ms = Number(r.stdout.trim());
+        const ms = Number((r.stdout ?? '').trim());
         return r.status === 0 && Number.isFinite(ms) ? ms : null;
     }
     const r = spawnSync('ps', ['-o', 'etimes=', '-p', String(pid)], { encoding: 'utf-8', timeout: 5000 });
     const seconds = Number(r.stdout.trim());
     return r.status === 0 && Number.isFinite(seconds) ? Date.now() - seconds * 1000 : null;
+}
+
+/** Whether a process created at `created` is the one that wrote `state`, and not another holding its pid. */
+function wroteState(created: number | null, state: DaemonState): boolean {
+    return created !== null && Math.abs(created - state.started_at_ms) <= START_TOLERANCE_MS;
 }
 
 /**
@@ -126,7 +133,7 @@ export async function stopDaemon(buildDir: string, replyMs: number = REPLY_MS): 
         const state = readStateFile(path);
         if (state === null) throw err;
         const created = processStartMs(state.pid);
-        if (created === null || Math.abs(created - state.started_at_ms) > START_TOLERANCE_MS) {
+        if (!wroteState(created, state)) {
             throw new DaemonUnavailable(
                 `the daemon (pid ${state.pid}) does not answer and was left running: `
                 + `its creation time ${created ?? 'is unreadable'} does not match the state file (${state.started_at_ms})`,
@@ -139,19 +146,121 @@ export async function stopDaemon(buildDir: string, replyMs: number = REPLY_MS): 
 }
 
 /** `daemon status` and `daemon stop`: prints the answer and returns the exit code. */
-export async function runControlCommand(op: ControlOp): Promise<number> {
+export async function runControlCommand(op: ControlOp, force = false): Promise<number> {
     try {
-        if (op === 'stop') {
-            const result = await stopDaemon(ownBuildDir());
-            console.log(result.how === 'terminated' ? `the daemon did not answer: pid ${result.pid} terminated` : 'the daemon is stopping');
-        } else {
-            console.log(JSON.stringify(await controlRequest('status', ownBuildDir()), null, 2));
-        }
+        console.log(op === 'stop'
+            ? await stopReport(ownBuildDir(), force)
+            : JSON.stringify(await statusReport(ownBuildDir()), null, 2));
         return 0;
     } catch (err) {
         console.error(err instanceof Error ? err.message : String(err));
         return 1;
     }
+}
+
+/**
+ * Stops the daemon that takes sessions; `force` also terminates the ones already
+ * stopping. With no daemon to stop, those are otherwise reported and left alone.
+ */
+async function stopReport(buildDir: string, force: boolean): Promise<string> {
+    // They go first: the daemon stopped below becomes one of them, and its calls are left to finish.
+    const terminated = force ? terminateDraining(buildDir).map((pid) => `terminated the stopping daemon pid ${pid}`) : [];
+    try {
+        const result = await stopDaemon(buildDir);
+        const stopped = result.how === 'terminated' ? `the daemon did not answer: pid ${result.pid} terminated` : 'the daemon is stopping';
+        return [...terminated, stopped].join('\n');
+    } catch (err) {
+        if (terminated.length > 0) return [...terminated, (err as Error).message].join('\n');
+        if (force || readStateFile(stateFilePath(canonicalCodeRoot(buildDir))) !== null) throw err;
+        const draining = await drainingReplies(buildDir);
+        if (draining.length === 0) throw err;
+        return `the daemon is already stopping: ${draining.map(describeDraining).join('; ')}. \`daemon stop --force\` terminates it`;
+    }
+}
+
+function describeDraining(reply: Record<string, unknown>): string {
+    if (reply.answering === false) return `pid ${reply.pid} does not answer`;
+    const { finishing } = reply.stopping as { finishing: Array<{ tool: string; path: string | null }> };
+    return `pid ${reply.pid} finishes ${finishing.map((c) => `${c.tool} of ${c.path}`).join(', ')}`;
+}
+
+/** Terminates each stopping daemon whose pid still belongs to the process that wrote its record; returns those pids. */
+function terminateDraining(buildDir: string): number[] {
+    const terminated: number[] = [];
+    for (const path of drainingFilePaths(canonicalCodeRoot(buildDir))) {
+        const state = readStateFile(path);
+        if (state === null) continue;
+        if (isAlive(state.pid)) {
+            const created = processStartMs(state.pid);
+            if (created === null) {
+                console.error(`pid ${state.pid} was left running: its creation time is unreadable`);
+                continue;
+            }
+            if (wroteState(created, state)) {
+                process.kill(state.pid);
+                terminated.push(state.pid);
+            }
+        }
+        removeOwnStateFile(path, state);
+    }
+    return terminated;
+}
+
+/** The daemon that takes sessions, with the stopping ones under `draining` when there are any. */
+async function statusReport(buildDir: string): Promise<Record<string, unknown>> {
+    let running: Record<string, unknown> | undefined;
+    let unavailable: unknown;
+    try {
+        running = await controlRequest('status', buildDir);
+    } catch (err) {
+        if (!(err instanceof DaemonUnavailable)) throw err;
+        unavailable = err;
+    }
+    // A daemon on its way out is recorded a moment before its state file goes.
+    const draining = (await drainingReplies(buildDir)).filter((reply) => running === undefined || reply.instance !== running.instance);
+    if (draining.length === 0) {
+        if (running === undefined) throw unavailable;
+        return running;
+    }
+    return running === undefined ? { ok: true, running: false, draining } : { ...running, draining };
+}
+
+function isAlive(pid: number): boolean {
+    try {
+        process.kill(pid, 0);
+        return true;
+    } catch (err) {
+        return (err as NodeJS.ErrnoException).code === 'EPERM';
+    }
+}
+
+/**
+ * What each stopping daemon of this build answers to `status`; one that does not
+ * answer is listed by its pid. The record of a process that is gone, or whose
+ * pid now belongs to another one, is removed.
+ */
+async function drainingReplies(buildDir: string): Promise<Array<Record<string, unknown>>> {
+    const replies: Array<Record<string, unknown>> = [];
+    for (const path of drainingFilePaths(canonicalCodeRoot(buildDir))) {
+        try {
+            const state = readStateFile(path);
+            if (state === null) continue;
+            if (!isAlive(state.pid)) {
+                removeOwnStateFile(path, state);
+                continue;
+            }
+            try {
+                replies.push(await send('status', state, REPLY_MS));
+            } catch (err) {
+                const created = processStartMs(state.pid);
+                if (created !== null && !wroteState(created, state)) removeOwnStateFile(path, state);
+                else replies.push({ pid: state.pid, answering: false, error: (err as Error).message });
+            }
+        } catch (err) {
+            console.error(`cannot use the record of a stopping daemon (${path}): ${(err as Error).message}`);
+        }
+    }
+    return replies;
 }
 
 /** Sends one CONTROL request to the daemon whose code root is `buildDir`. */
@@ -160,9 +269,13 @@ export async function controlRequest(
     buildDir: string,
     replyMs: number = REPLY_MS,
 ): Promise<Record<string, unknown>> {
-    const codeRoot = canonicalCodeRoot(buildDir);
-    const state = readStateFile(stateFilePath(codeRoot));
+    const state = readStateFile(stateFilePath(canonicalCodeRoot(buildDir)));
     if (state === null) throw new DaemonUnavailable('no state file: the daemon is not running');
+    return send(op, state, replyMs);
+}
+
+/** Proves the shared key to the daemon `state` names, then sends it one CONTROL request. */
+async function send(op: ControlOp, state: DaemonState, replyMs: number): Promise<Record<string, unknown>> {
     let key: Buffer;
     try {
         key = loadKey(keyPath());

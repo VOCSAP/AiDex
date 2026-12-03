@@ -5,7 +5,7 @@
  */
 
 import { createHash } from 'crypto';
-import { mkdirSync, readFileSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'fs';
+import { mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'fs';
 import { homedir } from 'os';
 import { dirname, join, resolve } from 'path';
 import { fileURLToPath } from 'url';
@@ -50,6 +50,26 @@ export function codeRoot8(codeRoot: string): string {
 
 export function stateFilePath(codeRoot: string): string {
     return join(stateDir(), `${codeRoot8(codeRoot)}.json`);
+}
+
+/**
+ * Where a daemon that stopped taking sessions records itself while it finishes
+ * calls. A relay never reads it, so a successor can be launched meanwhile.
+ */
+export function drainingFilePath(codeRoot: string, pid: number): string {
+    return join(stateDir(), `${codeRoot8(codeRoot)}.draining.${pid}.json`);
+}
+
+export function drainingFilePaths(codeRoot: string): string[] {
+    let names: string[];
+    try {
+        names = readdirSync(stateDir());
+    } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === 'ENOENT') return [];
+        throw err;
+    }
+    const record = new RegExp(`^${codeRoot8(codeRoot)}\\.draining\\.\\d+\\.json$`);
+    return names.filter((name) => record.test(name)).map((name) => join(stateDir(), name));
 }
 
 /** Waits between attempts at a file another process is on: about 0.9 s in all. */

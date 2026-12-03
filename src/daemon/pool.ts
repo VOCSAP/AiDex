@@ -550,9 +550,17 @@ export class LaneExecutor implements Executor {
     }
 }
 
+/** A call a stop of the daemon waits for. */
+export interface FinishingCall {
+    tool: string;
+    path: string | null;
+    started_at_ms: number;
+}
+
 /** One worker per call, terminated once the call and its background work are over. */
 export class EphemeralExecutor implements Executor {
-    private readonly live = new Set<WorkerSlot>();
+    /** Every live worker, with its call when a stop waits for it. */
+    private readonly live = new Map<WorkerSlot, FinishingCall | null>();
     private closed = false;
 
     constructor(private readonly options: Pick<PoolOptions, 'workerUrl' | 'workerData' | 'connectModels' | 'bootTimeoutMs' | 'closeWaitMs'> = {}) {}
@@ -561,6 +569,10 @@ export class EphemeralExecutor implements Executor {
 
     get liveCount(): number {
         return this.live.size;
+    }
+
+    finishing(): FinishingCall[] {
+        return [...this.live.values()].filter((entry) => entry !== null);
     }
 
     async run(call: RoutedCall): Promise<Execution> {
@@ -572,7 +584,9 @@ export class EphemeralExecutor implements Executor {
             workerData: this.options.workerData,
             bootTimeoutMs: this.options.bootTimeoutMs ?? POOL_DEFAULTS.bootTimeoutMs,
         });
-        this.live.add(slot);
+        this.live.set(slot, call.finishOnStop
+            ? { tool: call.name, path: typeof call.args.path === 'string' ? call.args.path : null, started_at_ms: Date.now() }
+            : null);
         const done = () => {
             this.live.delete(slot);
             void slot.terminate();
@@ -588,19 +602,23 @@ export class EphemeralExecutor implements Executor {
         }
     }
 
+    /**
+     * Ends the workers still busy after the close bound, except those running a
+     * call a stop waits for: those are waited for without a bound.
+     */
     async close(): Promise<void> {
         this.closed = true;
-        let giveUp: NodeJS.Timeout | undefined;
-        const waitMs = this.options.closeWaitMs ?? POOL_DEFAULTS.closeWaitMs;
-        await Promise.race([
-            new Promise<void>((resolve) => {
-                const check = () => (this.live.size === 0 ? resolve() : void setTimeout(check, 25).unref());
-                check();
-            }),
-            new Promise<void>((resolve) => { giveUp = setTimeout(resolve, waitMs); }),
-        ]);
+        const bounded = () => [...this.live].filter(([, finishing]) => finishing === null).map(([slot]) => slot);
+        const until = (over: () => boolean) => new Promise<void>((resolve) => {
+            const check = () => (over() ? resolve() : void setTimeout(check, 25));
+            check();
+        });
+        let late = false;
+        const giveUp = setTimeout(() => { late = true; }, this.options.closeWaitMs ?? POOL_DEFAULTS.closeWaitMs);
+        await until(() => late || bounded().length === 0);
         clearTimeout(giveUp);
-        await Promise.all([...this.live].map((slot) => slot.terminate()));
+        await Promise.all(bounded().map((slot) => slot.terminate()));
+        await until(() => this.live.size === 0);
     }
 }
 
