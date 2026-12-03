@@ -174,8 +174,8 @@ async function main() {
     // rebuild-index adds `fresh: true`, a FULL rebuild that ignores the per-file
     // hash skip. It stays CLI-only so an agent cannot trigger it from a normal
     // flow. `fresh` clears `files` and `items` only; tasks, notes and metadata
-    // survive. An interrupted run leaves an incomplete index whose
-    // schema_version does not advance.
+    // survive. A run interrupted before its commit leaves the previous index in
+    // place.
     if (args[0] === 'init' || args[0] === 'rebuild-index') {
         const subcommand = args[0];
         const rebuild = subcommand === 'rebuild-index';

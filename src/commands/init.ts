@@ -114,7 +114,7 @@ export interface InitParams {
     name?: string;
     languages?: string[];
     exclude?: string[];
-    fresh?: boolean;  // Force fresh re-index (delete all existing data)
+    fresh?: boolean;  // Force fresh re-index (delete all indexed files and terms)
     store_bodies?: boolean;  // Store full method bodies in DB (vorbereitend für Embeddings)
     embeddings?: boolean;    // Implies store_bodies=true (Embeddings brauchen Bodies)
     // LLM-layer config (v1.25). Persisted per project in global.db.
@@ -553,8 +553,7 @@ export async function init(params: InitParams): Promise<InitResult> {
 
     const incremental = dbExists && !params.fresh && !literalCoverageUpgraded && !lineRangesUpgraded;
 
-    // Create database (incremental keeps existing data)
-    const db = createDatabase(dbPath, projectName, params.path, incremental);
+    const db = createDatabase(dbPath, projectName, params.path);
     const queries = createQueries(db);
 
     // Determine store_bodies setting (precedence: explicit param > embeddings flag > metadata > default false)
@@ -606,8 +605,11 @@ export async function init(params: InitParams): Promise<InitResult> {
     /** Literal coverage, accumulated per language across this run (Lot 3). */
     const literalStats = new Map<string, { seen: number; indexed: number }>();
 
-    // Use transaction for bulk insert
+    // A full re-parse drops the old data inside the bulk insert transaction:
+    // readers keep the previous index until the new one commits, and an
+    // interrupted run leaves it in place.
     db.transaction(() => {
+        if (!incremental) db.clearIndexedData();
         for (const filePath of files) {
             try {
                 const result = indexFile(params.path, filePath, db, queries, incremental, storeBodies);
@@ -720,8 +722,7 @@ export async function init(params: InitParams): Promise<InitResult> {
     // `schema_version` moves to LINE_RANGES_SCHEMA here. It is part of the promise the
     // oracle reads back, so it must be made only once the literals are actually
     // in the tables: an interrupted reindex dies before this point, leaving the
-    // prior version -- incomplete and honest about it, rather than complete-looking
-    // and wrong.
+    // prior index and its version.
     if (!incremental) {
         const perLanguage: CoverageRecord['perLanguage'] = {};
         for (const [language, stat] of literalStats) {

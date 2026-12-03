@@ -248,6 +248,15 @@ export class AiDexDatabase {
     }
 
     /**
+     * Delete every indexed file and term; ON DELETE CASCADE takes the rows that
+     * hang off them. Tasks, notes and metadata stay.
+     */
+    clearIndexedData(): void {
+        this.db.exec('DELETE FROM files');
+        this.db.exec('DELETE FROM items');
+    }
+
+    /**
      * Get the underlying better-sqlite3 database instance
      */
     getDb(): Database.Database {
@@ -323,19 +332,12 @@ export function openDatabase(dbPath: string, readonly = false): AiDexDatabase {
 }
 
 /**
- * Create and initialize a new AiDex database
- * If incremental=true, keeps existing data for incremental updates
- * If incremental=false (default), clears all data for fresh re-index
+ * Create an AiDex database, or bring an existing one to the current schema.
+ * Indexed data is kept.
  */
-export function createDatabase(dbPath: string, projectName?: string, projectRoot?: string, incremental = false): AiDexDatabase {
+export function createDatabase(dbPath: string, projectName?: string, projectRoot?: string): AiDexDatabase {
     const db = new AiDexDatabase({ dbPath });
     db.initSchema();
-
-    if (!incremental) {
-        // Clear all data for fresh re-index (ON DELETE CASCADE handles related tables)
-        db.getDb().exec('DELETE FROM files');
-        db.getDb().exec('DELETE FROM items');
-    }
 
     if (projectName) {
         db.setMetadata('project_name', projectName);

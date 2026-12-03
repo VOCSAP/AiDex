@@ -12,7 +12,6 @@ import Database from 'better-sqlite3';
 import { init, LINE_RANGES_SCHEMA } from '../build/commands/init.js';
 import { update } from '../build/commands/update.js';
 import { handleToolCall } from '../build/server/tools.js';
-import { createDatabase } from '../build/db/index.js';
 
 const SOURCE = [
     'export class Widget {',
@@ -165,16 +164,13 @@ describe('schema migration to line ranges', () => {
         expect(again.filesSkipped).toBeGreaterThan(0);
     });
 
-    test('an interrupted run leaves an index that the next init re-parses', async () => {
+    test('schema 1.4 is re-parsed by the next init', async () => {
         const dir = project();
         write(dir, 'src/widget.ts', SOURCE);
         expect((await init({ path: dir })).success).toBe(true);
         withDb(dir, db => {
             db.prepare("UPDATE metadata SET value = '1.4' WHERE key = 'schema_version'").run();
         });
-
-        const opened = createDatabase(join(dir, '.aidex', 'index.db'), 'widget', dir, false);
-        opened.close();
 
         const resumed = await init({ path: dir });
         expect(resumed.success).toBe(true);
