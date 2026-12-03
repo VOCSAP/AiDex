@@ -585,6 +585,8 @@ export interface FinishingCall {
 export class EphemeralExecutor implements Executor {
     /** Every live worker, with its call when a stop waits for it. */
     private readonly live = new Map<WorkerSlot, FinishingCall | null>();
+    /** Calls a stop waits for that were handed over and have no worker yet. */
+    private readonly awaitingWorker = new Set<FinishingCall>();
     private closed = false;
 
     constructor(private readonly options: Pick<PoolOptions, 'workerUrl' | 'workerData' | 'connectModels' | 'bootTimeoutMs' | 'closeWaitMs' | 'buildReplaced'> = {}) {}
@@ -603,11 +605,20 @@ export class EphemeralExecutor implements Executor {
     }
 
     finishing(): FinishingCall[] {
-        return [...this.live.values()].filter((entry) => entry !== null);
+        return [...this.awaitingWorker, ...[...this.live.values()].filter((entry) => entry !== null)];
     }
 
     async run(call: RoutedCall): Promise<Execution> {
-        if (this.options.buildReplaced && await this.options.buildReplaced()) throw notStarted(call);
+        const finishing: FinishingCall | null = call.finishOnStop
+            ? { tool: call.name, path: typeof call.args.path === 'string' ? call.args.path : null, started_at_ms: Date.now() }
+            : null;
+        // Counted from the hand-over: a drain that begins during the look decides from finishing() whether to stay reachable.
+        if (finishing) this.awaitingWorker.add(finishing);
+        try {
+            if (this.options.buildReplaced && await this.options.buildReplaced()) throw notStarted(call);
+        } finally {
+            if (finishing) this.awaitingWorker.delete(finishing);
+        }
         if (this.closed) throw new Error('the daemon is shutting down');
         this.created += 1;
         const slot = new WorkerSlot({
@@ -616,9 +627,7 @@ export class EphemeralExecutor implements Executor {
             workerData: this.options.workerData,
             bootTimeoutMs: this.options.bootTimeoutMs ?? POOL_DEFAULTS.bootTimeoutMs,
         });
-        this.live.set(slot, call.finishOnStop
-            ? { tool: call.name, path: typeof call.args.path === 'string' ? call.args.path : null, started_at_ms: Date.now() }
-            : null);
+        this.live.set(slot, finishing);
         const done = () => {
             this.live.delete(slot);
             void slot.terminate();
@@ -651,7 +660,7 @@ export class EphemeralExecutor implements Executor {
         await until(() => late || bounded().length === 0);
         clearTimeout(giveUp);
         await Promise.all(bounded().map((slot) => slot.terminate()));
-        await until(() => this.live.size === 0);
+        await until(() => this.live.size === 0 && this.awaitingWorker.size === 0);
     }
 }
 
