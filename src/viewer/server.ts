@@ -9,7 +9,7 @@
  */
 
 import express from 'express';
-import { createServer } from 'http';
+import { createServer, type IncomingMessage } from 'http';
 import { WebSocketServer, WebSocket } from 'ws';
 import { spawn } from 'child_process';
 import path from 'path';
@@ -24,6 +24,23 @@ import { DEFAULT_EXCLUDED_DIRS } from '../commands/global/global-init.js';
 import Database from 'better-sqlite3';
 
 const PORT = 3333;
+
+// The viewer has no authentication: it answers only requests addressed to it by
+// a loopback name, and websockets opened by its own pages. A page of another
+// site names itself in Origin, and in Host when it rebinds DNS to this machine.
+function isOwnHost(host: string | undefined): boolean {
+    return host === `localhost:${PORT}` || host === `127.0.0.1:${PORT}`;
+}
+
+function isOwnOrigin(origin: string): boolean {
+    return origin === `http://localhost:${PORT}` || origin === `http://127.0.0.1:${PORT}`;
+}
+
+// An image or a link of another site reaches the viewer under its loopback name
+// and without Origin; the browser still reports that site in Sec-Fetch-Site.
+function isOwnFetch(site: string | string[] | undefined): boolean {
+    return site === undefined || site === 'same-origin' || site === 'none';
+}
 
 // Per-client send-queue cap. Above this, broadcast frames are dropped rather
 // than buffered. Without this guard ws's internal queue grows without bound
@@ -180,9 +197,23 @@ async function openViewer(projectPath: string, initialTab?: string, options?: { 
     viewerDbPath = dbPath;
     viewerDb = projectDb;
     const app = express();
+    app.use((req, res, next) => {
+        if (!isOwnHost(req.headers.host) || !isOwnFetch(req.headers['sec-fetch-site'])) {
+            res.status(403).end();
+            return;
+        }
+        next();
+    });
     server = createServer(app);
     servedProjectPath = resolvedProjectPath;
-    const socketServer = new WebSocketServer({ server });
+    const socketServer = new WebSocketServer({
+        server,
+        // A browser always names the page opening a websocket; only local programs send no Origin.
+        verifyClient: (info: { origin: string | undefined; req: IncomingMessage }, done: (ok: boolean, code: number) => void) => done(
+            isOwnHost(info.req.headers.host) && (info.origin === undefined || isOwnOrigin(info.origin)),
+            403,
+        ),
+    });
     wss = socketServer;
 
     // Swallow ws errors that bubble up from the attached HTTP server (e.g. EADDRINUSE).
