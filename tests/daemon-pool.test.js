@@ -807,6 +807,7 @@ describe('the daemon process under concurrent sessions', () => {
         expect(status.pool.alive_threads).toHaveLength(2);
         expect(status.pool.alive_threads).not.toContain(loads[0].thread);
         expect(status.models.workers.map((w) => w.model)).toEqual(['jina-code']);
+        expect(status.models.created).toBe(1);
     });
 
     test('while another process holds the write lock, aidex_query answers within a second with the stale file reported', async () => {

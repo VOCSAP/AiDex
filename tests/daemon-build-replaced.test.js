@@ -4,7 +4,7 @@
  */
 
 import { spawnSync } from 'child_process';
-import { mkdirSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, rmSync, writeFileSync } from 'fs';
 import { dirname, join } from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
 
@@ -198,6 +198,21 @@ export async function resolve(specifier, context, next) {
 }
 `;
 
+function registeredProject(home) {
+    const project = join(home, 'proj');
+    mkdirSync(join(project, 'src'), { recursive: true });
+    writeFileSync(join(project, 'src', 'a.ts'), 'export function projFn(): number { return 1; }\n');
+    writeFileSync(join(home, 'register-project.mjs'), `
+        const { GlobalDatabase } = await import(${JSON.stringify(new URL('db/global-database.js', BUILD_URL).href)});
+        const db = new GlobalDatabase();
+        db.registerProject(${JSON.stringify(project)}, 'proj', { languages: ['typescript'], files: 1, items: 1, methods: 1, types: 0, sizeBytes: 1 });
+        db.close();
+    `);
+    const made = spawnSync(NODE_BIN, [join(home, 'register-project.mjs')], { env: { ...process.env, HOME: home, USERPROFILE: home }, encoding: 'utf-8' });
+    expect(made.stderr).toBe('');
+    return project;
+}
+
 describe('a background embedding refresh after the build was replaced', () => {
     let setup;
     let daemon;
@@ -209,17 +224,7 @@ describe('a background embedding refresh after the build was replaced', () => {
 
     test('gets no model worker, which the daemon logs before it exits', async () => {
         setup = watchedHome(STUBBED_MODEL);
-        const project = join(setup.home, 'proj');
-        mkdirSync(join(project, 'src'), { recursive: true });
-        writeFileSync(join(project, 'src', 'a.ts'), 'export function projFn(): number { return 1; }\n');
-        writeFileSync(join(setup.home, 'register-project.mjs'), `
-            const { GlobalDatabase } = await import(${JSON.stringify(new URL('db/global-database.js', BUILD_URL).href)});
-            const db = new GlobalDatabase();
-            db.registerProject(${JSON.stringify(project)}, 'proj', { languages: ['typescript'], files: 1, items: 1, methods: 1, types: 0, sizeBytes: 1 });
-            db.close();
-        `);
-        const made = spawnSync(NODE_BIN, [join(setup.home, 'register-project.mjs')], { env: { ...process.env, HOME: setup.home, USERPROFILE: setup.home }, encoding: 'utf-8' });
-        expect(made.stderr).toBe('');
+        const project = registeredProject(setup.home);
         daemon = await startDaemon(setup.home, { env: setup.env });
         const { client } = await openSession(daemon, { hello: { cwd: project } });
         const tool = (id, name, args) => rpc(client, { id, method: 'tools/call', params: { name, arguments: args } }, 60000);
@@ -231,6 +236,55 @@ describe('a background embedding refresh after the build was replaced', () => {
 
         await until(() => /no jina-code model worker is created/.test(daemon.stderr()), 20000, 'the refusal to be logged');
         expect(await exitWithin(daemon, 15000)).toBe(0);
+    }, 120000);
+});
+
+const HELD_MODEL = `
+const stub = ${JSON.stringify(`
+import { existsSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+export const env = {};
+export async function pipeline(task, id) {
+    const dim = id.includes('bge-small') ? 384 : 768;
+    return async (texts) => {
+        writeFileSync(join(process.env.HOME, 'embedding'), '');
+        while (!existsSync(join(process.env.HOME, 'release'))) await new Promise((resolve) => setTimeout(resolve, 100));
+        return { data: new Float32Array(texts.length * dim).fill(0.5), dims: [texts.length, dim] };
+    };
+}
+`)};
+export async function resolve(specifier, context, next) {
+    if (specifier === '@xenova/transformers') return { url: 'data:text/javascript,' + encodeURIComponent(stub), shortCircuit: true };
+    return next(specifier, context);
+}
+`;
+
+describe('a build replaced while an init runs', () => {
+    let setup;
+    let daemon;
+
+    afterAll(async () => {
+        await daemon?.stop();
+        if (setup) removeHome(setup.home);
+    });
+
+    test('leaves a daemon whose status says it is stopping because of it', async () => {
+        setup = watchedHome(HELD_MODEL);
+        const project = registeredProject(setup.home);
+        daemon = await startDaemon(setup.home, { env: setup.env });
+        const { client } = await openSession(daemon, { hello: { cwd: project } });
+        client.sendJson(TYPE.MCP, { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'aidex_init', arguments: { path: project, embeddings: true } } });
+        await until(() => existsSync(join(setup.home, 'embedding')), 40000, 'the init to reach the model');
+
+        setup.replace();
+        expect(await hello(daemon)).toBe('shutting_down');
+        await until(() => readState(daemon.statePath) === null, 5000, 'the state file to go');
+        const answer = spawnSync(NODE_BIN, [join(BUILD_DIR, 'index.js'), 'daemon', 'status'], { encoding: 'utf-8', timeout: 40000, env: { ...process.env, HOME: setup.home, USERPROFILE: setup.home } });
+        writeFileSync(join(setup.home, 'release'), '');
+
+        expect(answer.stderr).toBe('');
+        expect(JSON.parse(answer.stdout).draining).toEqual([expect.objectContaining({ state: 'stopping', cause: 'build_replaced' })]);
+        expect(await exitWithin(daemon, 20000)).toBe(0);
     }, 120000);
 });
 

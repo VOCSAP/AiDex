@@ -541,6 +541,7 @@ describe('a daemon asked to stop during an init', () => {
             expect(reply.running).toBe(false);
             expect(reply.draining).toHaveLength(1);
             expect(reply.draining[0].pid).toBe(daemon.child.pid);
+            expect(reply.draining[0]).toMatchObject({ state: 'stopping', cause: 'requested' });
             expect(reply.draining[0].stopping.finishing).toEqual([
                 { tool: 'aidex_init', path: setup.project, started_at_ms: expect.any(Number), elapsed_ms: expect.any(Number) },
             ]);
@@ -924,6 +925,7 @@ describe('signals sent to a daemon during an init', () => {
         writeFileSync(join(home, 'signal'), '');
         seen.afterFirst = await exitWithin(daemon, 2000);
         seen.records = records(home).length;
+        seen.cause = json(cli(home, 'status')).draining?.[0]?.cause;
         writeFileSync(join(home, 'signal'), '');
         seen.afterSecond = await exitWithin(daemon, 5000);
         // Ends the embedding child, should anything have left it running.
@@ -936,6 +938,6 @@ describe('signals sent to a daemon during an init', () => {
     });
 
     test('the first one drains like a stop, the second one exits at once', () => {
-        expect(seen).toEqual({ afterFirst: 'still running', records: 1, afterSecond: 1 });
+        expect(seen).toEqual({ afterFirst: 'still running', records: 1, cause: 'signal', afterSecond: 1 });
     });
 });

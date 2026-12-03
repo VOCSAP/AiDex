@@ -590,6 +590,8 @@ export class EphemeralExecutor implements Executor {
     constructor(private readonly options: Pick<PoolOptions, 'workerUrl' | 'workerData' | 'connectModels' | 'bootTimeoutMs' | 'closeWaitMs' | 'buildReplaced'> = {}) {}
 
     created = 0;
+    /** Calls that outlasted their bound; each one cost its worker. */
+    timeouts = 0;
 
     get liveCount(): number {
         return this.live.size;
@@ -624,6 +626,7 @@ export class EphemeralExecutor implements Executor {
         try {
             await slot.ready;
             const execution = await slot.run(call, call.timeoutMs);
+            if (slot.timedOut) this.timeouts += 1;
             void execution.background.then(done);
             return execution;
         } catch (err) {
@@ -652,6 +655,14 @@ export class EphemeralExecutor implements Executor {
     }
 }
 
+/** A call past its bound that its shared worker has not answered yet. */
+export interface OverdueCall {
+    tool: string;
+    timeout_ms: number;
+    /** Time since the call was sent to the worker. */
+    elapsed_ms: number;
+}
+
 /**
  * One long-lived worker that runs several calls at once, for the module state
  * a lane must keep between calls. It is created on the first call, created
@@ -661,6 +672,9 @@ export class SharedWorkerExecutor implements Executor {
     private slot?: WorkerSlot;
     private closed = false;
     created = 0;
+    /** Calls that outlasted their bound, answered since or not. */
+    timeouts = 0;
+    private readonly unanswered = new Set<{ tool: string; timeout_ms: number; sentAt: number }>();
 
     constructor(private readonly options: Pick<PoolOptions, 'workerUrl' | 'workerData' | 'connectModels' | 'bootTimeoutMs' | 'closeWaitMs' | 'buildReplaced'> = {}) {}
 
@@ -680,12 +694,21 @@ export class SharedWorkerExecutor implements Executor {
         const running = slot.run(call);
         if (call.timeoutMs === undefined) return running;
         const timeoutMs = call.timeoutMs;
+        const sentAt = Date.now();
         let timer: NodeJS.Timeout | undefined;
         const late = new Promise<Execution>((resolve) => {
-            timer = setTimeout(() => resolve({
-                result: failure(`${call.name} did not answer within ${timeoutMs} ms; its lane was released, the worker keeps running`),
-                background: Promise.resolve(),
-            }), timeoutMs);
+            timer = setTimeout(() => {
+                this.timeouts += 1;
+                const entry = { tool: call.name, timeout_ms: timeoutMs, sentAt };
+                this.unanswered.add(entry);
+                running
+                    .finally(() => this.unanswered.delete(entry))
+                    .catch((err: Error) => console.error(`aidex daemon: ${call.name} failed past its bound: ${err.message}`));
+                resolve({
+                    result: failure(`${call.name} did not answer within ${timeoutMs} ms; its lane was released, the worker keeps running`),
+                    background: Promise.resolve(),
+                });
+            }, timeoutMs);
             timer.unref();
         });
         try {
@@ -693,6 +716,11 @@ export class SharedWorkerExecutor implements Executor {
         } finally {
             clearTimeout(timer);
         }
+    }
+
+    overdue(): OverdueCall[] {
+        const now = Date.now();
+        return [...this.unanswered].map(({ tool, timeout_ms, sentAt }) => ({ tool, timeout_ms, elapsed_ms: now - sentAt }));
     }
 
     /** The thread id of the worker, proved by a round trip; null when there is none. */

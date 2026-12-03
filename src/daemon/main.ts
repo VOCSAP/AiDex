@@ -6,6 +6,7 @@
 
 import { loadKey } from './auth.js';
 import { buildLatch, buildWasReplaced, readStartBuildId } from './build-watch.js';
+import type { StopCause } from './server.js';
 import { canonicalCodeRoot, drainingFilePath, keyPath, ownBuildDir, stateFilePath } from './state-file.js';
 
 /** Exit status that tells a relay the native addons do not load under this node. */
@@ -47,6 +48,7 @@ export async function runDaemon(): Promise<void> {
     const { EphemeralExecutor, LaneExecutor, Pool, SharedWorkerExecutor, WorkerBootTimeout, parseWorkerCeiling } = await import('./pool.js');
     const { Router } = await import('./router.js');
     const { declaredTools } = await import('../server/tools.js');
+    const { resolveLlmCreds } = await import('../llm/config.js');
 
     // Until the state file is published there is no daemon to leave, and the floor of the pool has to start.
     let published = false;
@@ -54,7 +56,7 @@ export async function runDaemon(): Promise<void> {
         async () => published && buildWasReplaced(buildDir, buildId),
         () => {
             console.error('aidex daemon: the build on disk was replaced, stopping');
-            void stop();
+            void stop('build_replaced');
         },
     );
 
@@ -89,12 +91,18 @@ export async function runDaemon(): Promise<void> {
         console.error('aidex daemon: unhandled rejection:', reason);
     });
 
+    /** The variable of the daemon's environment the global LLM key is read from, if it is. */
+    const llmKeyFromEnv = async () => {
+        const creds = await resolveLlmCreds();
+        return creds?.envVarName ? { var: creds.envVarName, source: creds.source } : null;
+    };
+
     let stopping = false;
-    const stop = async () => {
+    const stop = async (cause?: StopCause) => {
         if (stopping) return;
         stopping = true;
         router.beginStop();
-        await server.drain();
+        await server.drain(cause);
         await executor.close();
         await models.close();
         await server.close();
@@ -108,14 +116,25 @@ export async function runDaemon(): Promise<void> {
         statePath: stateFilePath(codeRoot),
         startedAtMs: Math.round(Date.now() - process.uptime() * 1000),
         router,
-        extraStatus: async () => ({
-            pool: { ...pool.stats(), alive_threads: await pool.pingAll().catch(() => null) },
-            long_workers: { live: longCalls.liveCount, created: longCalls.created },
-            search_worker: { thread: await searchCalls.ping().catch(() => null), created: searchCalls.created },
-            host_worker: { thread: await hostCalls.ping().catch(() => null), created: hostCalls.created },
-            models: models.stats(),
-        }),
-        onStopRequested: () => void stop(),
+        extraStatus: async () => {
+            // Waited for together: one after the other, held workers outlast the wait of `daemon status`.
+            const [poolThreads, searchThread, hostThread, llmEnv] = await Promise.all([
+                pool.pingAll().catch(() => null),
+                searchCalls.ping().catch(() => null),
+                hostCalls.ping().catch(() => null),
+                // A llm.json the resolution cannot digest must not take `daemon status` down with it.
+                llmKeyFromEnv().catch(() => null),
+            ]);
+            return {
+                pool: { ...pool.stats(), alive_threads: poolThreads },
+                long_workers: { live: longCalls.liveCount, created: longCalls.created, timeouts: longCalls.timeouts },
+                search_worker: { thread: searchThread, created: searchCalls.created, timeouts: searchCalls.timeouts, overdue: searchCalls.overdue() },
+                host_worker: { thread: hostThread, created: hostCalls.created, timeouts: hostCalls.timeouts, overdue: hostCalls.overdue() },
+                models: models.stats(),
+                llm_env: llmEnv,
+            };
+        },
+        onStopRequested: () => void stop('requested'),
         onRetired: () => void stop(),
         busy: () => executor.busy,
         limits: { idleMs: idle.idleMs },
@@ -128,7 +147,7 @@ export async function runDaemon(): Promise<void> {
     const onSignal = () => {
         signals += 1;
         if (signals > 1) process.exit(1);
-        void stop();
+        void stop('signal');
     };
     process.on('SIGTERM', onSignal);
     process.on('SIGINT', onSignal);

@@ -90,13 +90,22 @@ export interface DaemonServerOptions {
     buildReplaced?: () => Promise<boolean>;
 }
 
+/** Why a daemon gave up its place while its sessions go on. */
+type RetireCause = 'surplus' | 'idle';
+
+/** Why a daemon was told to stop. */
+export type StopCause = 'requested' | 'signal' | 'build_replaced';
+
 export interface DaemonServer {
     readonly port: number;
     readonly instance: string;
     sessionCount(): number;
     preAuthCount(): number;
-    /** Removes the state file, takes no new session, lets calls in flight finish, then closes every session. */
-    drain(): Promise<void>;
+    /**
+     * Removes the state file, takes no new session, lets calls in flight finish,
+     * then closes every session. Without a cause, that of a retirement stays.
+     */
+    drain(cause?: StopCause): Promise<void>;
     /** Drains, stops listening and closes every connection. */
     close(): Promise<void>;
 }
@@ -131,6 +140,8 @@ export async function startDaemonServer(options: DaemonServerOptions): Promise<D
     let retired = false;
     /** Reported as retired already, while the connections in their handshake are still welcomed. */
     let leavingIdle = false;
+    /** Why the daemon takes no new session; absent while it is active. */
+    let cause: RetireCause | StopCause | undefined;
     let ownerCheck: NodeJS.Timeout | undefined;
     let buildCheck: NodeJS.Timeout | undefined;
     let idleCheck: NodeJS.Timeout | undefined;
@@ -412,6 +423,8 @@ export async function startDaemonServer(options: DaemonServerOptions): Promise<D
             sessions: sessions.size,
             in_flight: [...sessions.values()].reduce((n, s) => n + s.inFlight, 0),
             lanes: options.router.stats(),
+            state: shuttingDown ? 'stopping' : retired || leavingIdle ? 'retired' : 'active',
+            ...(cause && { cause }),
             ...((retired || leavingIdle) && { retired: true }),
             ...(shuttingDown && {
                 stopping: {
@@ -461,8 +474,9 @@ export async function startDaemonServer(options: DaemonServerOptions): Promise<D
     }
 
     let draining: Promise<void> | undefined;
-    function drain(): Promise<void> {
+    function drain(why?: StopCause): Promise<void> {
         draining ??= (async () => {
+            cause = why ?? cause;
             clearTimeout(ownerCheck);
             clearTimeout(buildCheck);
             clearTimeout(idleCheck);
@@ -518,6 +532,7 @@ export async function startDaemonServer(options: DaemonServerOptions): Promise<D
                 return;
             }
             console.error('aidex daemon: the state file names another daemon, taking no new session');
+            cause ??= 'surplus';
             retire();
         }, delayMs);
     }
@@ -537,6 +552,7 @@ export async function startDaemonServer(options: DaemonServerOptions): Promise<D
      */
     async function leaveIdle(): Promise<void> {
         leavingIdle = true;
+        cause ??= 'idle';
         if (options.drainingPath) record(options.drainingPath);
         removeOwnStateFile(options.statePath, own);
         const arriving = [...connections];
