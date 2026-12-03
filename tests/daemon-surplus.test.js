@@ -157,6 +157,21 @@ describe('what makes a daemon surplus', () => {
         });
     }, 60000);
 
+    test('a pid that cannot be a process id names nobody', async () => {
+        const dir = mkdtempSync(join(tmpdir(), 'aidex-surplus-pid-'));
+        const path = join(dir, 's.json');
+        try {
+            const named = {};
+            for (const pid of [1.5, -1, 0, 'NaN', 4242]) {
+                writeFileSync(path, JSON.stringify({ pid, instance: 'successor' }));
+                named[pid] = await namesAnotherDaemon(path, { pid: 1, instance: 'mine' });
+            }
+            expect(named).toEqual({ '1.5': false, '-1': false, 0: false, NaN: false, 4242: true });
+        } finally {
+            rmSync(dir, { recursive: true, force: true });
+        }
+    });
+
     test('a file that cannot be read does not, and reading it never blocks the thread', () => {
         const r = serverProbe(`
             const real = { sync: fs.readFileSync, async: fs.promises.readFile };

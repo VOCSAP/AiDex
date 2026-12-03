@@ -348,7 +348,7 @@ Pourquoi un plancher de 2 et non de 1. Avec un seul worker, l'appel d'une sessio
 - Les tâches de plusieurs secondes n'entrent jamais dans ce pool : voie `long`.
 - La demande réelle de concurrence n'est pas mesurée (§9). N, le plancher et le seuil se recalibrent sur le compteur d'attentes, pas sur une intuition.
 
-**État livré par le sous-lot 4b (commit `4470ac6`).** Constantes de `POOL_DEFAULTS` et `WORKER_CEILING` (`src/daemon/pool.ts:12-26`, DÉDUIT par lecture). **Aucune de ces valeurs n'est mesurée : toutes sont SUPPOSÉES.**
+**État livré par le sous-lot 4b (commit `86c4d5e`).** Constantes de `POOL_DEFAULTS` et `WORKER_CEILING` (`src/daemon/pool.ts:12-26`, DÉDUIT par lecture). **Aucune de ces valeurs n'est mesurée : toutes sont SUPPOSÉES.**
 
 | Constante | Valeur | Effet à l'échéance |
 |---|---|---|
@@ -358,6 +358,7 @@ Pourquoi un plancher de 2 et non de 1. Avec un seul worker, l'appel d'une sessio
 | Retour au plancher | 60 s | un worker au-dessus du plancher, sans appel ni tâche de fond, est terminé (`becameIdle`, `pool.ts:517-530`) |
 | Borne par appel d'outil | 60 s | voir ci-dessous |
 | Démarrage d'un worker | 30 s | sans message `ready`, le worker est terminé (`WorkerBootTimeout`, `pool.ts:40,85-88`) ; si le pool n'en a aucun autre, les appels en file échouent (`pool.ts:455-460`). Au démarrage du daemon, voir §6.1 pour le code de sortie |
+| Recul entre deux démarrages ratés | double à chaque échec à partir de 600 ms, 30 s au plus | la création sur file d'attente attend ce recul depuis le dernier échec, un démarrage réussi le remet à zéro ; le remplacement du plancher ne l'attend pas (`maxStartBackoffMs`, `pool.ts:22-23` ; `nextStartAt`, `:533-537` ; `ensureFloor`, `:404-408` ; ajouté par `4a6b4b0`) |
 | Attente des tâches de fond d'un worker arrêté sur délai | 30 s | `backgroundWaitMs`, `pool.ts:21,193-204` ; voir « Plafond » ci-dessous |
 | Attente à la fermeture | 10 s | §6.3 |
 
@@ -398,7 +399,7 @@ La décision 3 de l'opérateur (aucune session n'attend une autre, §1) est donc
 
 **Borne de 120 s par requête d'embedding, 600 s pour le chargement du modèle (SUPPOSÉES, non mesurées).** Deux délais distincts depuis le lot 5 (`requestTimeoutMs` 120 000 et `loadTimeoutMs` 600 000, `src/daemon/model-manager.ts:37-38`, DÉDUIT) : le chargement d'un modèle est borné à 600 s (`:113-119`), l'inférence d'une requête à 120 s (`:232-236`). À l'échéance de l'un ou de l'autre, le worker de modèle est terminé ; le prochain appel sur ce modèle en crée un neuf, et les autres requêtes en vol sur ce worker tombent avec lui. La séparation retire l'ancienne contrainte « 120 s au-dessus d'un chargement à froid plus un lot ». La borne d'inférence dépasse toujours celle de 60 s du pool : un appel `read` ou `write` bloqué sur un embedding est coupé par son worker d'outils avant que le worker de modèle ne le soit.
 
-**Défaut corrigé au sous-lot 4b (RAPPORTÉ, message du commit `4470ac6`).** Sur un port partagé, l'attente et la numérotation des requêtes étaient tenues par modèle : deux modèles en vol sur le même worker d'outils pouvaient recevoir les vecteurs l'un de l'autre. L'état est maintenant unique par port.
+**Défaut corrigé au sous-lot 4b (RAPPORTÉ, message du commit `86c4d5e`).** Sur un port partagé, l'attente et la numérotation des requêtes étaient tenues par modèle : deux modèles en vol sur le même worker d'outils pouvaient recevoir les vecteurs l'un de l'autre. L'état est maintenant unique par port.
 
 **Éviction, par inactivité :**
 
@@ -595,7 +596,7 @@ Toutes les lignes de ce tableau viennent du même instrument (`Get-Process`, WS 
 |---|---|---|---|
 | Fil principal seul, sans pool | 89 Mo | 106 Mo | MESURÉ par le lot 4 |
 | Avec 1 worker | environ 130 Mo | environ 150 Mo | estimation du lot 4 ; état que le daemon livré n'atteint pas (plancher de 2) |
-| **Vrai daemon, 2 workers, l'état de repos** | **174 Mo** | **202 Mo** | MESURÉ par le sous-lot 4b sur le daemon réel, fils vivants prouvés par ping et par des appels servis (RAPPORTÉ, commit `4470ac6`) ; remplace l'estimation « environ 165 / 195 » |
+| **Vrai daemon, 2 workers, l'état de repos** | **174 Mo** | **202 Mo** | MESURÉ par le sous-lot 4b sur le daemon réel, fils vivants prouvés par ping et par des appels servis (RAPPORTÉ, commit `86c4d5e`) ; remplace l'estimation « environ 165 / 195 » |
 | **Vrai daemon, 4 workers** | **242 Mo** | **288 Mo** | MESURÉ, même source ; remplace l'estimation « environ 250 / 290 » |
 | Un worker de plus, entre 2 et 4 | 34 Mo | 43 Mo | DÉDUIT des deux lignes précédentes : (242 - 174) / 2 et (288 - 202) / 2 |
 | Banc à 4 workers, au repos | 186 Mo | 230 Mo | MESURÉ ; base du banc 44 Mo WS, donc non additionnable aux lignes ci-dessus |

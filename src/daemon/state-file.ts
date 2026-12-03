@@ -138,7 +138,7 @@ export async function namesAnotherDaemon(path: string, own: { pid: number; insta
     } catch {
         return false;
     }
-    if (typeof current?.pid !== 'number' || typeof current.instance !== 'string') return false;
+    if (typeof current?.pid !== 'number' || !Number.isInteger(current.pid) || current.pid <= 0 || typeof current.instance !== 'string') return false;
     return current.pid !== own.pid || current.instance !== own.instance;
 }
 
