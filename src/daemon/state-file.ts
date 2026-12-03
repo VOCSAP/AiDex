@@ -5,7 +5,7 @@
  */
 
 import { createHash } from 'crypto';
-import { mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'fs';
+import { mkdirSync, readFileSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'fs';
 import { homedir } from 'os';
 import { dirname, join, resolve } from 'path';
 import { fileURLToPath } from 'url';
@@ -52,17 +52,48 @@ export function stateFilePath(codeRoot: string): string {
     return join(stateDir(), `${codeRoot8(codeRoot)}.json`);
 }
 
+/** Waits between attempts at a file another process is on: about 0.9 s in all. */
+const RETRY_DELAYS_MS: readonly number[] = [1, 2, 4, 8, 16, 32, ...Array<number>(13).fill(64)];
+
+const failedWith = (err: unknown, codes: readonly string[]) => codes.includes((err as NodeJS.ErrnoException).code ?? '');
+
+/**
+ * Windows refuses to rename over, unlink or open a file while some other handle
+ * is on it. Runs `op` again while it fails with one of `codes`, blocking the
+ * thread, then throws its last error.
+ */
+function retryWhileHeld<T>(codes: readonly string[], op: () => T): T {
+    for (const delay of RETRY_DELAYS_MS) {
+        try {
+            return op();
+        } catch (err) {
+            if (!failedWith(err, codes)) throw err;
+        }
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delay);
+    }
+    return op();
+}
+
 export function writeStateFile(path: string, state: DaemonState): void {
     mkdirSync(dirname(path), { recursive: true });
     const staging = `${path}.${process.pid}.tmp`;
     writeFileSync(staging, JSON.stringify(state));
-    renameSync(staging, path);
+    try {
+        retryWhileHeld(['EPERM'], () => renameSync(staging, path));
+    } catch (err) {
+        rmSync(staging, { force: true });
+        throw err;
+    }
 }
 
+/**
+ * `null` when there is no file or it is not JSON. A file that stays held by
+ * another process throws: that says nothing about what the file holds.
+ */
 export function readStateFile(path: string): DaemonState | null {
     let text: string;
     try {
-        text = readFileSync(path, 'utf-8');
+        text = retryWhileHeld(['EPERM', 'EBUSY'], () => readFileSync(path, 'utf-8'));
     } catch (err) {
         if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null;
         throw err;
@@ -76,18 +107,22 @@ export function readStateFile(path: string): DaemonState | null {
 
 /**
  * Removes the file when it still names this daemon. Reading then removing is
- * not atomic: a daemon that publishes between the two loses its file.
+ * not atomic: a daemon that publishes between the two loses its file. A file
+ * that stays held by another process is logged and left behind, so that a
+ * shutdown goes on.
  */
 export function removeOwnStateFile(path: string, own: { pid: number; instance: string }): boolean {
-    const current = readStateFile(path);
-    if (current === null || current.pid !== own.pid || current.instance !== own.instance) {
-        return false;
-    }
     try {
-        unlinkSync(path);
+        const current = readStateFile(path);
+        if (current === null || current.pid !== own.pid || current.instance !== own.instance) {
+            return false;
+        }
+        retryWhileHeld(['EBUSY', 'EPERM'], () => unlinkSync(path));
     } catch (err) {
-        if ((err as NodeJS.ErrnoException).code === 'ENOENT') return false;
-        throw err;
+        if (failedWith(err, ['ENOENT'])) return false;
+        if (!failedWith(err, ['EBUSY', 'EPERM'])) throw err;
+        console.error(`aidex daemon: the state file ${path} is held by another process and was left behind: ${(err as Error).message}`);
+        return false;
     }
     return true;
 }
