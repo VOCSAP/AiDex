@@ -111,6 +111,7 @@ export async function runDaemon(): Promise<void> {
             models: models.stats(),
         }),
         onStopRequested: () => void stop(),
+        onRetired: () => void stop(),
         finishing: () => longCalls.finishing(),
         drainingPath: drainingFilePath(codeRoot, process.pid),
     });

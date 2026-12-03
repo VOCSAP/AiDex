@@ -22,7 +22,7 @@ import {
 import type { FinishingCall } from './pool.js';
 import type { Router } from './router.js';
 import { MAX_IN_FLIGHT, Session, parseHello } from './session.js';
-import { removeOwnStateFile, writeStateFile, type DaemonState } from './state-file.js';
+import { namesAnotherDaemon, removeOwnStateFile, writeStateFile, type DaemonState } from './state-file.js';
 
 export interface DaemonLimits {
     sessions: number;
@@ -30,6 +30,9 @@ export interface DaemonLimits {
     handshakeMs: number;
     inFlight: number;
     drainMs: number;
+    /** Delay before the first look at who the state file names, then between looks. */
+    ownerFirstCheckMs: number;
+    ownerCheckMs: number;
 }
 
 export const DEFAULT_LIMITS: DaemonLimits = {
@@ -38,6 +41,8 @@ export const DEFAULT_LIMITS: DaemonLimits = {
     handshakeMs: 9000,
     inFlight: MAX_IN_FLIGHT,
     drainMs: 10000,
+    ownerFirstCheckMs: 2000,
+    ownerCheckMs: 30000,
 };
 
 export interface DaemonServerOptions {
@@ -52,9 +57,11 @@ export interface DaemonServerOptions {
     limits?: Partial<DaemonLimits>;
     /** Called after a CONTROL stop request has been answered. */
     onStopRequested?: () => void;
+    /** Called once the state file named another daemon and the last session has closed since. */
+    onRetired?: () => void;
     /** The calls a stop waits for. While there are any, a draining daemon keeps answering CONTROL. */
     finishing?: () => FinishingCall[];
-    /** Where a draining daemon records itself while it waits for them. */
+    /** Where a daemon that takes no new session records itself: once retired, or while a drain waits for them. */
     drainingPath?: string;
 }
 
@@ -85,6 +92,9 @@ export async function startDaemonServer(options: DaemonServerOptions): Promise<D
     let preAuth = 0;
     let shuttingDown = false;
     let stoppingSince = 0;
+    let retired = false;
+    let noSessionLeft: (() => void) | undefined;
+    let ownerCheck: NodeJS.Timeout | undefined;
     let state: DaemonState;
 
     class Conn {
@@ -221,7 +231,7 @@ export async function startDaemonServer(options: DaemonServerOptions): Promise<D
         }
 
         private onFirstFrame(frame: Frame): void {
-            if (shuttingDown && frame.type !== FrameType.CONTROL) {
+            if ((shuttingDown || retired) && frame.type !== FrameType.CONTROL) {
                 this.refuse('shutting_down', 'daemon is shutting down');
                 return;
             }
@@ -317,6 +327,7 @@ export async function startDaemonServer(options: DaemonServerOptions): Promise<D
             if (this.session) {
                 sessions.delete(this.session.id);
                 void this.session.close();
+                if (sessions.size === 0) noSessionLeft?.();
             }
         }
     }
@@ -333,6 +344,7 @@ export async function startDaemonServer(options: DaemonServerOptions): Promise<D
             sessions: sessions.size,
             in_flight: [...sessions.values()].reduce((n, s) => n + s.inFlight, 0),
             lanes: options.router.stats(),
+            ...(retired && { retired: true }),
             ...(shuttingDown && {
                 stopping: {
                     since_ms: stoppingSince,
@@ -383,6 +395,7 @@ export async function startDaemonServer(options: DaemonServerOptions): Promise<D
     let draining: Promise<void> | undefined;
     function drain(): Promise<void> {
         draining ??= (async () => {
+            clearTimeout(ownerCheck);
             const reachable = (options.finishing?.().length ?? 0) > 0;
             // Recorded before the state file goes, so that `daemon status` never finds neither.
             if (reachable && options.drainingPath) record(options.drainingPath);
@@ -390,7 +403,11 @@ export async function startDaemonServer(options: DaemonServerOptions): Promise<D
             shuttingDown = true;
             stoppingSince = Date.now();
             // No relay reads the record, so staying reachable does not keep a successor from starting.
-            if (!reachable) net.close();
+            if (!reachable) {
+                net.close();
+                // A retirement left a record, which would now describe a daemon that does not answer.
+                if (options.drainingPath) removeOwnStateFile(options.drainingPath, own);
+            }
             const endIdle = () => {
                 for (const conn of connections) {
                     if (conn.idle && (reachable ? conn.stage === 'session' : conn.stage !== 'control')) conn.end();
@@ -411,6 +428,36 @@ export async function startDaemonServer(options: DaemonServerOptions): Promise<D
         })();
         return draining;
     }
+
+    /**
+     * Takes no new session and resolves once the open ones have closed by
+     * themselves. The listener stays, and a record lets `daemon status` and
+     * `daemon stop` reach it although the state file names another; the drain
+     * that follows closes the listener, or keeps it while a call has to finish.
+     */
+    function retire(): Promise<void> {
+        retired = true;
+        if (options.drainingPath) record(options.drainingPath);
+        return new Promise((resolve) => {
+            noSessionLeft = resolve;
+            if (sessions.size === 0) resolve();
+        });
+    }
+
+    function checkOwnerAfter(delayMs: number): void {
+        ownerCheck = setTimeout(async () => {
+            const surplus = await namesAnotherDaemon(options.statePath, own);
+            if (shuttingDown) return;
+            if (!surplus) {
+                checkOwnerAfter(limits.ownerCheckMs);
+                return;
+            }
+            console.error('aidex daemon: the state file names another daemon, taking no new session');
+            await retire();
+            options.onRetired?.();
+        }, delayMs);
+    }
+    checkOwnerAfter(limits.ownerFirstCheckMs);
 
     let closing: Promise<void> | undefined;
     function close(): Promise<void> {

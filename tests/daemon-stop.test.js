@@ -299,7 +299,7 @@ describe('the records of stopping daemons', () => {
         expect(r.kept).toBe(true);
     }, 60000);
 
-    test('stop --force goes through every record when the creation time probe cannot be launched', () => {
+    test.each(['win32', 'linux'])('stop --force goes through every record when the creation time probe cannot be launched (%s)', (platform) => {
         const hooks = `
             const stub = "export function spawnSync() { return { error: new Error('ENOENT'), status: null }; }";
             export async function resolve(specifier, context, next) {
@@ -316,6 +316,7 @@ describe('the records of stopping daemons', () => {
             const base = process.env.AIDEX_BUILD_URL;
             const state = await import(base + 'daemon/state-file.js');
             const { runControlCommand } = await import(base + 'daemon/control.js');
+            Object.defineProperty(process, 'platform', { value: ${JSON.stringify(platform)} });
             mkdirSync(join(process.env.HOME, '.aidex'), { recursive: true });
             const root = state.canonicalCodeRoot(fileURLToPath(base).replace(/[\\\\/]$/, ''));
             const pids = [process.pid, process.ppid];
@@ -519,6 +520,7 @@ describe('a daemon asked to stop during an init', () => {
 
     test('closes its session at the end of the drain and lives on until the init is over', () => {
         expect(seen.stop.status).toBe(0);
+        expect(seen.stop.out).not.toContain('--force');
         expect(seen.sessionClosed).toBe(true);
         expect(seen.aliveAfterBounds).toBe(true);
         expect(seen.exit).toBe(0);
@@ -672,6 +674,10 @@ describe('stop --force with a daemon at work next to a stopping one that hangs',
         expect(seen.stateFile).toBe(false);
     });
 
+    test('says to force again should the daemon it has just stopped not exit', () => {
+        expect(seen.forced.out).toContain('the daemon is stopping; if it does not exit, run `daemon stop --force` again once it is listed as stopping');
+    });
+
     test('leaves the daemon it has just stopped to finish its init', () => {
         expect(seen.afterForce).toBe('still running');
         expect(seen.records).toEqual([`${root8()}.draining.${daemon.child.pid}.json`]);
@@ -729,6 +735,108 @@ describe('draining a server that still has a call to finish', () => {
         `, { hooksSource: hooks });
         expect(r).toEqual(['write state', 'write record', 'remove state', 'remove record']);
     }, 60000);
+});
+
+// An init in the session of a daemon whose state file then names a successor; resolves once it refuses sessions.
+async function startSurplusInit({ home, project, env }) {
+    const daemon = await startDaemon(home, { env });
+    const { client } = await openSession(daemon, { hello: { cwd: project } });
+    writeFileSync(daemon.statePath, JSON.stringify({ ...daemon.state, port: 9, instance: 'successor' }));
+    client.sendJson(TYPE.MCP, { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'aidex_init', arguments: { path: project, embeddings: true } } });
+    await until(() => stubLog(home).includes('embed'), 40000, 'the init to reach the model');
+    const end = Date.now() + 45000;
+    for (;;) {
+        const probe = await FrameClient.connect(daemon.state.port);
+        await authenticate(probe, daemon.key, { expectInstance: daemon.state.instance });
+        probe.sendJson(TYPE.HELLO, helloBody(daemon.state, { cwd: project }));
+        const reply = await probe.next();
+        probe.close();
+        if (reply.type === TYPE.ERROR) return { daemon, client };
+        if (Date.now() > end) throw new Error('the daemon never refused a session');
+        await sleep(500);
+    }
+}
+
+describe('daemon stop on a retired daemon whose session runs an init', () => {
+    let setup;
+    let daemon;
+    const seen = {};
+
+    beforeAll(async () => {
+        setup = stopHome();
+        const { home } = setup;
+        ({ daemon } = await startSurplusInit(setup));
+        unlinkSync(daemon.statePath);
+        seen.first = cli(home, 'stop');
+        seen.second = cli(home, 'stop');
+        seen.alive = daemon.child.exitCode === null;
+        writeFileSync(join(home, 'release'), '');
+        seen.exit = await exitWithin(daemon, 30000);
+        seen.done = stubLog(home).includes('done');
+    }, 150000);
+
+    afterAll(async () => {
+        if (setup) writeFileSync(join(setup.home, 'release'), '');
+        await daemon?.stop();
+        if (setup) removeHome(setup.home);
+    });
+
+    test('asks it to stop, after which it is already stopping and is not asked again', () => {
+        expect(seen.first.status).toBe(0);
+        expect(seen.first.out).toContain(`the retired daemon pid ${daemon.child.pid} is stopping`);
+        expect(seen.second.status).toBe(0);
+        expect(seen.second.out).toMatch(/already stopping.*aidex_init/);
+        expect(seen.second.out).not.toContain('the retired daemon');
+    });
+
+    test('leaves the init to finish', () => {
+        expect(seen.alive).toBe(true);
+        expect(seen.done).toBe(true);
+        expect(seen.exit).toBe(0);
+    });
+});
+
+describe('a surplus daemon whose last session closes during an init', () => {
+    let setup;
+    let daemon;
+    const seen = {};
+
+    beforeAll(async () => {
+        setup = stopHome();
+        const { home } = setup;
+        const started = await startSurplusInit(setup);
+        daemon = started.daemon;
+        const { client } = started;
+        client.send(TYPE.BYE);
+        await until(() => records(home).length === 1, 10000, 'the record of the stopping daemon');
+        await sleep(1000);
+        seen.alive = daemon.child.exitCode === null;
+        seen.status = cli(home, 'status');
+        writeFileSync(join(home, 'release'), '');
+        seen.exit = await exitWithin(daemon, 20000);
+        seen.done = stubLog(home).includes('done');
+        seen.records = records(home);
+        seen.named = readState(daemon.statePath)?.instance;
+    }, 150000);
+
+    afterAll(async () => {
+        if (setup) writeFileSync(join(setup.home, 'release'), '');
+        await daemon?.stop();
+        if (setup) removeHome(setup.home);
+    });
+
+    test('finishes the init like a stop would, listed as stopping meanwhile', () => {
+        expect(seen.alive).toBe(true);
+        expect(seen.status.status).toBe(0);
+        expect(json(seen.status).draining[0].stopping.finishing[0].tool).toBe('aidex_init');
+        expect(seen.done).toBe(true);
+        expect(seen.exit).toBe(0);
+        expect(seen.records).toEqual([]);
+    });
+
+    test('leaves the state file to the daemon it names', () => {
+        expect(seen.named).toBe('successor');
+    });
 });
 
 describe('signals sent to a daemon during an init', () => {

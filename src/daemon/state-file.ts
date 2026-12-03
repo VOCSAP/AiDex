@@ -6,6 +6,7 @@
 
 import { createHash } from 'crypto';
 import { mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'fs';
+import { readFile } from 'fs/promises';
 import { homedir } from 'os';
 import { dirname, join, resolve } from 'path';
 import { fileURLToPath } from 'url';
@@ -123,6 +124,22 @@ export function readStateFile(path: string): DaemonState | null {
     } catch {
         return null;
     }
+}
+
+/**
+ * Whether the file names a daemon other than `own`, from a single read that does
+ * not block the thread. A file that is absent, held or not a state names nobody:
+ * a daemon on its way out removes its file, which appoints no successor.
+ */
+export async function namesAnotherDaemon(path: string, own: { pid: number; instance: string }): Promise<boolean> {
+    let current: Partial<DaemonState> | null;
+    try {
+        current = JSON.parse(await readFile(path, 'utf-8')) as Partial<DaemonState> | null;
+    } catch {
+        return false;
+    }
+    if (typeof current?.pid !== 'number' || typeof current.instance !== 'string') return false;
+    return current.pid !== own.pid || current.instance !== own.instance;
 }
 
 /**

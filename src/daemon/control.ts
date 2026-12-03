@@ -109,7 +109,7 @@ function processStartMs(pid: number): number | null {
         return r.status === 0 && Number.isFinite(ms) ? ms : null;
     }
     const r = spawnSync('ps', ['-o', 'etimes=', '-p', String(pid)], { encoding: 'utf-8', timeout: 5000 });
-    const seconds = Number(r.stdout.trim());
+    const seconds = Number((r.stdout ?? '').trim());
     return r.status === 0 && Number.isFinite(seconds) ? Date.now() - seconds * 1000 : null;
 }
 
@@ -159,23 +159,48 @@ export async function runControlCommand(op: ControlOp, force = false): Promise<n
 }
 
 /**
- * Stops the daemon that takes sessions; `force` also terminates the ones already
- * stopping. With no daemon to stop, those are otherwise reported and left alone.
+ * Stops the daemon that takes sessions and the retired ones; `force` terminates
+ * instead every daemon recorded beside it. With nothing to stop, those already
+ * stopping are reported and left alone.
  */
 async function stopReport(buildDir: string, force: boolean): Promise<string> {
     // They go first: the daemon stopped below becomes one of them, and its calls are left to finish.
-    const terminated = force ? terminateDraining(buildDir).map((pid) => `terminated the stopping daemon pid ${pid}`) : [];
+    const others = force ? [] : await drainingReplies(buildDir);
+    const done = force
+        ? terminateDraining(buildDir).map((pid) => `terminated the stopping daemon pid ${pid}`)
+        : await stopRetired(others);
     try {
         const result = await stopDaemon(buildDir);
-        const stopped = result.how === 'terminated' ? `the daemon did not answer: pid ${result.pid} terminated` : 'the daemon is stopping';
-        return [...terminated, stopped].join('\n');
+        const again = force ? '; if it does not exit, run `daemon stop --force` again once it is listed as stopping' : '';
+        const stopped = result.how === 'terminated' ? `the daemon did not answer: pid ${result.pid} terminated` : `the daemon is stopping${again}`;
+        return [...done, stopped].join('\n');
     } catch (err) {
-        if (terminated.length > 0) return [...terminated, (err as Error).message].join('\n');
+        if (done.length > 0) return [...done, (err as Error).message].join('\n');
         if (force || readStateFile(stateFilePath(canonicalCodeRoot(buildDir))) !== null) throw err;
-        const draining = await drainingReplies(buildDir);
-        if (draining.length === 0) throw err;
-        return `the daemon is already stopping: ${draining.map(describeDraining).join('; ')}. \`daemon stop --force\` terminates it`;
+        const stopping = others.filter((reply) => !awaitsSessions(reply));
+        if (stopping.length === 0) throw err;
+        return `the daemon is already stopping: ${stopping.map(describeDraining).join('; ')}. \`daemon stop --force\` terminates it`;
     }
+}
+
+/** A retired daemon nobody asked to stop yet: it goes only once its sessions close. */
+function awaitsSessions(reply: Record<string, unknown>): boolean {
+    return reply.retired === true && reply.stopping === undefined;
+}
+
+/** Asks the retired daemons among `replies` to stop; returns what to report of those that took it. */
+async function stopRetired(replies: Array<Record<string, unknown>>): Promise<string[]> {
+    const asked: string[] = [];
+    for (const reply of replies.filter(awaitsSessions)) {
+        try {
+            // A status reply names the port and the instance, which is what a request needs.
+            await send('stop', reply as unknown as DaemonState, REPLY_MS);
+            asked.push(`the retired daemon pid ${reply.pid} is stopping`);
+        } catch (err) {
+            console.error(`cannot stop the retired daemon pid ${reply.pid}: ${(err as Error).message}`);
+        }
+    }
+    return asked;
 }
 
 function describeDraining(reply: Record<string, unknown>): string {

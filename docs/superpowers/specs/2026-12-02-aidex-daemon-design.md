@@ -459,7 +459,9 @@ Le port 3334 n'appartient pas à cette voie : c'est le serveur de progression de
 
 **Environnement du daemon** : celui du relais, moins `AIDEX_TOOLS_DISABLE`, `NODE_OPTIONS` et toute variable `CLAUDE_CODE_*` (comparaison insensible à la casse sous Windows). `NODE_OPTIONS` est retiré parce que la première session figerait ses options, un `--inspect` par exemple, pour tout le daemon. Le daemon n'écrit que des diagnostics sur stdout.
 
-**Daemon en trop.** Chaque daemon relit le fichier d'état 2 s après son `listen`, puis toutes les 30 s. S'il n'y figure plus, il ferme son écoute, ne touche pas au fichier, et sort quand sa dernière session se ferme. Entre-temps il sert ses sessions, correct mais dégradé (§2.1).
+**Daemon en trop.** Chaque daemon relit le fichier d'état 2 s après son `listen`, puis toutes les 30 s, par une seule lecture asynchrone. Si le fichier nomme un autre `pid` ou une autre `instance`, il refuse tout nouveau `HELLO` (`shutting_down`), ne touche pas au fichier, et suit la séquence d'arrêt du §6.3 quand sa dernière session se ferme ; entre-temps il sert ses sessions, correct mais dégradé (§2.1). L'écoute n'est fermée que par cette séquence, qui la garde pour `CONTROL` tant qu'un `init` reste à finir. Un fichier absent, tenu par un autre processus ou illisible ne nomme personne : le daemon reste en service et relit au tour suivant.
+
+Tant qu'il lui reste des sessions, ce qui peut durer des jours sur un ancien build, il publie l'enregistrement `<racine8>.draining.<pid>.json` (§6.3) et son `status` porte `retired: true` : `daemon status` le liste sous `draining`. `daemon stop` sans `--force` lui envoie un `CONTROL stop` ordinaire, car seul un `init` est protégé ; s'il en finit un, la suite est celle du §6.3, et un nouveau `stop` le dit déjà en arrêt sans le redemander. `daemon stop --force` le termine comme tout daemon enregistré, muet ou non. Un retrait sans `init` à finir supprime l'enregistrement en fermant l'écoute.
 
 ### 6.2 Repli sur le serveur direct
 
